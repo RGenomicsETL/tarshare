@@ -15,6 +15,8 @@ articles:
   contents:
   - identity
   - files
+  - durable
+  - use-cases
   - operations
 
 reference:
@@ -22,23 +24,33 @@ reference:
   desc: Wrap a target or an expression so its result is looked up before it runs.
   contents:
   - tar_shared
-  - shared_run
-- title: Cache and repositories
-  desc: Configure the shared directory or store, serve it to other hosts, and expose it through the targets CAS interface.
+  - tarshare_run
+  - tarshare_step
+- title: Stores
+  desc: Serve a store, describe it for clients, and keep content objects in a DuckLake.
   contents:
-  - shared_cache
-  - shared_serve
-  - shared_repository
+  - tarshare_serve
+  - tarshare_connect
+  - tarshare_disconnect
+  - tarshare_stop
+  - tarshare_lake
+  - tarshare_repository
+- title: Task calls
+  desc: Queue calls of named handlers and run them in worker processes.
+  contents:
+  - tarshare_tasks
 - title: Inputs and context
   desc: Declare what the computation depends on beyond its code.
   contents:
-  - shared_context
-  - shared_file
-  - shared_file_vector
-  - shared_path
-- title: Retention and maintenance
+  - tarshare_context
+  - tarshare_file
+  - tarshare_file_vector
+  - tarshare_path
+- title: Retention and collection
   desc: Who holds a result, and how unreferenced data is removed.
   contents:
-  - shared_owner
-  - shared_references
-  - shared_gc
+  - tarshare_owner
+  - tarshare_retention
+- title: internal
+  contents:
+  - tarshare_cas

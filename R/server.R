@@ -230,6 +230,10 @@ tarshare_verbs <- function(service, objects, lake) {
     WHERE NOT EXISTS (SELECT 1 FROM leases WHERE key = @key AND pipe = {pipe});"
   present <- "SELECT error('tarshare_storage_error: Object is not in the store: ' || @object)
     WHERE NOT EXISTS (SELECT 1 FROM {objects} WHERE hash = @object);"
+  # Put-if-absent decides what a key records, so a writer that lost its lease
+  # may still record and publish, unless its call was cancelled.
+  open <- "SELECT error('tarshare_lease_lost: The call was cancelled: ' || @key)
+    WHERE EXISTS (SELECT 1 FROM calls WHERE key = @key AND state = 'cancelled');"
   referenced <- "SELECT object FROM results UNION SELECT object FROM steps
     UNION SELECT input FROM calls UNION SELECT hash FROM holds UNION SELECT hash FROM staged"
   copy <- if (lake) {
@@ -257,11 +261,11 @@ tarshare_verbs <- function(service, objects, lake) {
     abandon = "DELETE FROM leases WHERE key = @key AND pipe = {pipe}; SELECT to_json(true);",
     step_begin = paste(lease, "
       SELECT to_json({object: (SELECT object FROM steps WHERE key = @key AND name = @name)});"),
-    step_record = paste(lease, present, "
+    step_record = paste(open, present, "
       INSERT INTO steps VALUES (@key, @name, @object) ON CONFLICT DO NOTHING;
       DELETE FROM holds WHERE pipe = {pipe} AND hash = @object;
       SELECT to_json({object: object}) FROM steps WHERE key = @key AND name = @name;"),
-    publish = paste(lease, present, "
+    publish = paste(open, present, "
       INSERT INTO results VALUES (@key, @object, @format, now()) ON CONFLICT DO NOTHING;
       INSERT INTO pins SELECT @owner, @key WHERE @owner IS NOT NULL ON CONFLICT DO NOTHING;
       UPDATE calls SET state = 'completed', error = NULL WHERE key = @key;
