@@ -1,6 +1,6 @@
 # A fingerprint describes only the command's statically referenced bindings.
 # Dynamic lookups, process state and external tools belong in explicit context.
-shared_identity <- function(command, envir, context = list(), seed = 0L,
+tarshare_identity <- function(command, envir, context = list(), seed = 0L,
                             packages = character()) {
   if (!is.environment(envir)) stop("`envir` must be an environment.", call. = FALSE)
   if (!is.numeric(seed) || length(seed) != 1L || is.na(seed) ||
@@ -128,7 +128,7 @@ shared_identity <- function(command, envir, context = list(), seed = 0L,
       # Materialize ALTREP vectors so equal values have the same representation.
       data <- vector(type, length(x))
       data[] <- x
-      if (is.character(data)) data <- shared_canonical_paths(data)
+      if (is.character(data)) data <- tarshare_canonical_paths(data)
       return(list(type = type, s4 = isS4(x), values = data,
                   attributes = attributes_snapshot(x, ast = ast)))
     }
@@ -168,7 +168,7 @@ shared_identity <- function(command, envir, context = list(), seed = 0L,
     R = list(version = as.character(getRversion()), platform = R.version$platform),
     command = command_snapshot, bindings = binding_snapshot,
     qualified = qualified_snapshot, context = context_snapshot,
-    packages = shared_package_records(used_packages, required = packages),
+    packages = tarshare_package_records(used_packages, required = packages),
     rng = list(kind = "L'Ecuyer-CMRG", normal = "Inversion", sample = "Rejection", seed = seed)
   )
   key <- digest::digest(payload, algo = "sha256", serializeVersion = 3L)
@@ -181,7 +181,7 @@ shared_identity <- function(command, envir, context = list(), seed = 0L,
 # identity is the object id and the path within the bundle, not where the cache
 # or a store mirror is mounted on this host. Only paths inside a directory that
 # is laid out as a tarshare cache, with the object present, are rewritten.
-shared_canonical_paths <- function(x) {
+tarshare_canonical_paths <- function(x) {
   pattern <- "^(.+)/objects/([a-f0-9]{64})/files(/.*)?$"
   for (i in which(!is.na(x) & grepl(pattern, x))) {
     root <- sub(pattern, "\\1", x[[i]])
@@ -196,7 +196,7 @@ shared_canonical_paths <- function(x) {
 
 # Include hard dependencies recursively; optional/dynamically selected packages
 # can be named in `packages`. Library locations are deliberately not identities.
-shared_package_records <- function(packages, required = character()) {
+tarshare_package_records <- function(packages, required = character()) {
   records <- list()
   pending <- unique(packages)
   while (length(pending)) {
@@ -210,7 +210,7 @@ shared_package_records <- function(packages, required = character()) {
       next
     }
     desc <- as.list(read.dcf(file.path(path, "DESCRIPTION"))[1L, ])
-    records[[pkg]] <- shared_package_record(desc)
+    records[[pkg]] <- tarshare_package_record(desc)
     dependency_fields <- intersect(c("Depends", "Imports", "LinkingTo"), names(desc))
     dependencies <- unlist(strsplit(paste(unlist(desc[dependency_fields]), collapse = ","),
                                     ",", fixed = TRUE), use.names = FALSE)
@@ -220,7 +220,7 @@ shared_package_records <- function(packages, required = character()) {
   records[sort(as.character(names(records)), method = "radix")]
 }
 
-shared_package_record <- function(description) {
+tarshare_package_record <- function(description) {
   fields <- c("Package", "Version", "Built", "RemoteSha", "GithubSHA1")
   record <- description[intersect(fields, names(description))]
   if (!is.null(record$Built)) {

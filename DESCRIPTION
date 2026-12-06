@@ -1,20 +1,21 @@
 Package: tarshare
-Title: Durable Results for 'targets' Pipelines
+Title: Durable Shared Results for R and 'targets'
 Version: 0.1.0.9000
 Authors@R: c(
     person("Sounkou Mahamane", "Toure", email = "sounkoutoure@gmail.com",
            role = c("aut", "cre")),
     person("RGenomicsETL", role = "cph"))
-Description: Gives 'targets' pipelines results that outlive the pipeline that
-    made them. A target declared with the opt-in factory is keyed by what it
-    computes: its code, the values and helper functions it refers to, package
-    identities, declared execution context and a reproducible random seed. The
-    result is computed once across independent stores, projects and target
-    names, and kept in a cache directory or in a store served to other hosts
-    over 'nanonext', with put-if-absent publication, leases bound to the client
-    connection and explicit owner-based retention. Supports R values and
-    complete file bundles. Uses public 'targets' interfaces without editing
-    pipeline metadata.
+Description: Computes an R command once per key across processes, projects
+    and hosts, and keeps the result in a store served over 'NNG' by a
+    'DuckDB' database with the 'ducknng' extension. The key covers the
+    command code, the values and helper functions it refers to, package
+    identities, a declared execution context and a reproducible random seed.
+    Leases belong to the client connection, so a killed process releases its
+    key at once; durable steps let the next process resume where it stopped,
+    and a task queue runs named handlers with a bounded number of attempts.
+    A target factory for 'targets' pipelines, a 'targets' content
+    repository, R values, file bundles, owner-based retention and content
+    objects in 'DuckLake' are supported.
 License: GPL-3
 URL: https://rgenomicsetl.github.io/tarshare/, https://github.com/RGenomicsETL/tarshare
 BugReports: https://github.com/RGenomicsETL/tarshare/issues
@@ -22,19 +23,23 @@ Encoding: UTF-8
 Depends: R (>= 4.1.0)
 Imports:
     codetools,
+    DBI,
     digest,
-    filelock,
+    duckdb (>= 1.5.6),
+    jsonlite,
     methods,
+    Rducknng,
     stats,
-    targets (>= 1.11.0),
+    tools,
     utils,
     vctrs
 Suggests:
     callr,
     knitr,
-    nanonext (>= 1.10.0),
     rmarkdown,
+    targets (>= 1.11.0),
     tinytest (>= 1.4.1)
+Additional_repositories: https://rgenomicsetl.r-universe.dev
 VignetteBuilder: knitr
 Roxygen: list(markdown = TRUE)
 Config/roxygen2/version: 8.1.1
