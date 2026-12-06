@@ -73,5 +73,6 @@ tarshare_collect <- function(store) {
   tarshare_store_check(store)
   tarshare_rpc(store, "collect_index")
   tarshare_rpc(store, "collect_objects")
+  tarshare_rpc(store, "collect_files")
   invisible(NULL)
 }

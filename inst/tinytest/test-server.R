@@ -52,6 +52,9 @@ lake_suite <- function(lake, root) {
   tarshare_release(store)
   tarshare_collect(store)
   expect_identical(objects(), 0)
+  if (dir.exists(lake$data_path)) {
+    expect_identical(list.files(lake$data_path, recursive = TRUE), character())
+  }
 }
 
 lake_available <- tryCatch({

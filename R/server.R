@@ -368,7 +368,16 @@ tarshare_verbs <- function(service, objects, lake) {
       SELECT to_json(true);",
     collect_objects = paste0(
       "DELETE FROM {objects} WHERE hash NOT IN (", referenced, ");
-       SELECT to_json(true);")
+       SELECT to_json(true);"),
+    # Deleted DuckLake rows stay in their data files until the snapshots which
+    # still see them expire.
+    collect_files = if (lake) {
+      "CALL ducklake_expire_snapshots('lake', older_than => now());
+       CALL ducklake_cleanup_old_files('lake', cleanup_all => true);
+       SELECT to_json(true);"
+    } else {
+      "SELECT to_json(true);"
+    }
   )
   close <- "
     UPDATE calls SET error = 'The worker connection closed.',
