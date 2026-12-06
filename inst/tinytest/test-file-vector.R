@@ -1,13 +1,13 @@
 library(tarshare)
 
-shared_test_file_vector <- function() {
-  shared_file(c(first = tempfile(), second = tempfile()),
+tarshare_test_file_vector <- function() {
+  tarshare_file(c(first = tempfile(), second = tempfile()),
               id = c("content:first", "content:second"))
 }
 
 # base extraction keeps paths, identities, and roles aligned
 (function() {
-  x <- shared_test_file_vector()
+  x <- tarshare_test_file_vector()
   selected <- x[c(2L, 1L, 2L)]
   expect_inherits(selected, "tarshare_file")
   expect_identical(as.character(selected), as.character(x)[c(2L, 1L, 2L)])
@@ -37,7 +37,7 @@ shared_test_file_vector <- function() {
 
 # concatenation requires and preserves immutable identities
 (function() {
-  x <- shared_test_file_vector()
+  x <- tarshare_test_file_vector()
   expect_identical(c(x[1L], x[2L]), x)
   expect_identical(c(x, NULL, character()), x)
   combined <- c(group = x[2L], x[1L], use.names = TRUE)
@@ -45,21 +45,21 @@ shared_test_file_vector <- function() {
                    c("content:second", "content:first"))
   expect_identical(names(combined), c("group.second", "first"))
   expect_null(names(c(x, use.names = FALSE)))
-  expect_error(c(x, "/unmarked/path"), "only shared_file")
-  expect_error(c(x, list(x)), "only shared_file")
+  expect_error(c(x, "/unmarked/path"), "only tarshare_file")
+  expect_error(c(x, list(x)), "only tarshare_file")
 })()
 
 # base replacement cannot silently retain an obsolete identity
 (function() {
-  x <- shared_test_file_vector()
-  expect_error(x[1L] <- "/replacement", "rebuild with shared_file")
-  expect_error(x[[1L]] <- "/replacement", "rebuild with shared_file")
-  expect_error(length(x) <- 1L, "rebuild with shared_file")
+  x <- tarshare_test_file_vector()
+  expect_error(x[1L] <- "/replacement", "rebuild with tarshare_file")
+  expect_error(x[[1L]] <- "/replacement", "rebuild with tarshare_file")
+  expect_error(length(x) <- 1L, "rebuild with tarshare_file")
 })()
 
 # vctrs slices and combines the paired identity data
 (function() {
-  x <- shared_test_file_vector()
+  x <- tarshare_test_file_vector()
   selected <- vctrs::vec_slice(x, c(2L, 1L, 2L))
   expect_identical(selected, x[c(2L, 1L, 2L)])
   expect_identical(vctrs::vec_slice(x, c(NA_integer_, 2L)),
@@ -70,7 +70,7 @@ shared_test_file_vector <- function() {
   expect_identical(vctrs::vec_restore(vctrs::vec_proxy(x), x), x)
   expect_identical(vctrs::vec_c(x[2L], x[1L]), x[2:1])
 
-  unnamed <- shared_file(tempfile(), id = "content:third")
+  unnamed <- tarshare_file(tempfile(), id = "content:third")
   combined <- vctrs::vec_c(unnamed, x)
   expect_identical(attr(combined, "tarshare_id"),
                    c("content:third", "content:first", "content:second"))

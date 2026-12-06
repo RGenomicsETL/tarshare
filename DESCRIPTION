@@ -30,6 +30,7 @@ Imports:
     methods,
     Rducknng,
     stats,
+    targets (>= 1.11.0),
     tools,
     utils,
     vctrs
@@ -37,7 +38,6 @@ Suggests:
     callr,
     knitr,
     rmarkdown,
-    targets (>= 1.11.0),
     tinytest (>= 1.4.1)
 Additional_repositories: https://rgenomicsetl.r-universe.dev
 VignetteBuilder: knitr

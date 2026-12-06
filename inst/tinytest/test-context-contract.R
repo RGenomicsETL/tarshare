@@ -4,15 +4,15 @@ library(tarshare)
 (function() {
   root <- tempfile("tarshare-context-")
   on.exit(unlink(root, recursive = TRUE))
-  cache <- shared_cache(root)
+  cache <- tarshare_cache(root)
   old <- options(tarshare.test.scale = 2L)
   on.exit(options(old), add = TRUE)
-  run <- function() suppressMessages(shared_run(getOption("tarshare.test.scale"), cache))
+  run <- function() suppressMessages(tarshare_run(getOption("tarshare.test.scale"), cache))
   expect_identical(run(), 2L)
   options(tarshare.test.scale = 3L)
   expect_identical(run(), 2L)
-  safe <- function() suppressMessages(shared_run(getOption("tarshare.test.scale"), cache,
-    context = shared_context(options = "tarshare.test.scale")))
+  safe <- function() suppressMessages(tarshare_run(getOption("tarshare.test.scale"), cache,
+    context = tarshare_context(options = "tarshare.test.scale")))
   expect_identical(safe(), 3L)
   options(tarshare.test.scale = 2L)
   expect_identical(safe(), 2L)
@@ -20,14 +20,14 @@ library(tarshare)
 
 # Equal output bytes are not an excuse to weaken action identity.
 (function() {
-  first <- tarshare:::shared_identity(quote(1L + 1L), baseenv())
-  second <- tarshare:::shared_identity(quote(2L), baseenv())
+  first <- tarshare:::tarshare_identity(quote(1L + 1L), baseenv())
+  second <- tarshare:::tarshare_identity(quote(2L), baseenv())
   expect_false(identical(first$key, second$key))
   root <- tempfile("tarshare-dedup-")
   on.exit(unlink(root, recursive = TRUE))
-  cache <- shared_cache(root)
-  expect_identical(suppressMessages(shared_run(1L + 1L, cache)), 2L)
-  expect_identical(suppressMessages(shared_run(2L, cache)), 2L)
+  cache <- tarshare_cache(root)
+  expect_identical(suppressMessages(tarshare_run(1L + 1L, cache)), 2L)
+  expect_identical(suppressMessages(tarshare_run(2L, cache)), 2L)
   expect_length(list.dirs(file.path(root, "actions"), recursive = FALSE), 2L)
   expect_length(list.dirs(file.path(root, "objects"), recursive = FALSE), 1L)
 })()
@@ -39,7 +39,7 @@ library(tarshare)
   on.exit(unlink(root, recursive = TRUE))
   script <- file.path(root, "_targets.R")
   pipeline <- bquote({
-    cache <- tarshare::shared_cache(.(file.path(root, "cache")))
+    cache <- tarshare::tarshare_cache(.(file.path(root, "cache")))
     list(tarshare::tar_shared(
       result, getOption("tarshare.test.scale"), cache,
       context = list(scale = getOption("tarshare.test.scale")),
@@ -74,10 +74,10 @@ library(tarshare)
   script <- file.path(root, "_targets.R")
   pipeline <- bquote({
     resource <- .(resource)
-    cache <- tarshare::shared_cache(.(file.path(root, "cache")))
+    cache <- tarshare::tarshare_cache(.(file.path(root, "cache")))
     list(tarshare::tar_shared(
       result, readLines(resource), cache,
-      context = tarshare::shared_context(
+      context = tarshare::tarshare_context(
         version = "unchanged", files = list(tool = resource)
       ),
       packages = character()
@@ -96,9 +96,9 @@ library(tarshare)
   run(b)
   expect_identical(targets::tar_read_raw("result", store = a), "version two")
   expect_identical(targets::tar_read_raw("result", store = b), "version two")
-  expect_error(shared_context(state = new.env()), "live environments")
-  cache <- shared_cache(file.path(root, "cache"))
-  expect_error(tar_shared_raw("x", quote(1L), cache,
+  expect_error(tarshare_context(state = new.env()), "live environments")
+  cache <- tarshare_cache(file.path(root, "cache"))
+  expect_error(tar_tarshare_raw("x", quote(1L), cache,
     context = quote(list(x = upstream))), "branch_context")
 })()
 
@@ -106,10 +106,10 @@ library(tarshare)
 (function() {
   one <- function(x) unclass(x) + 1L
   two <- function(x) unclass(x) + 2L
-  a <- shared_context(method = one)
-  b <- shared_context(method = two)
-  expect_false(identical(tarshare:::shared_identity(quote(NULL), baseenv(), a)$key,
-                         tarshare:::shared_identity(quote(NULL), baseenv(), b)$key))
-  descriptor <- shared_file(tempfile(), id = "immutable:not-localized")
-  expect_identical(shared_context(files = list(model = descriptor))$files$model, descriptor)
+  a <- tarshare_context(method = one)
+  b <- tarshare_context(method = two)
+  expect_false(identical(tarshare:::tarshare_identity(quote(NULL), baseenv(), a)$key,
+                         tarshare:::tarshare_identity(quote(NULL), baseenv(), b)$key))
+  descriptor <- tarshare_file(tempfile(), id = "immutable:not-localized")
+  expect_identical(tarshare_context(files = list(model = descriptor))$files$model, descriptor)
 })()

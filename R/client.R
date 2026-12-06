@@ -257,9 +257,9 @@ tarshare_fetch <- function(store, object) {
   if (!tarshare_is_key(object)) tarshare_storage_error("Invalid object ID from the store.")
   entry <- file.path(store$mirror, object)
   if (file.exists(file.path(entry, ".complete"))) {
-    record <- readRDS(file.path(entry, "record.rds"))
-    if (is.null(record$bundle) ||
-        tarshare_bundle_valid(entry, record$bundle, store$verify)) {
+    record <- tryCatch(readRDS(file.path(entry, "record.rds")), error = function(error) NULL)
+    if (is.list(record) && (is.null(record$bundle) ||
+        tarshare_bundle_valid(entry, record$bundle, store$verify))) {
       return(list(record = record, path = entry))
     }
     unlink(entry, recursive = TRUE)

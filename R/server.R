@@ -131,7 +131,7 @@ print.tarshare_server <- function(x, ...) {
 }
 
 tarshare_nonce <- function() {
-  digest::digest(list(Sys.getpid(), Sys.time(), stats::runif(1)), algo = "sha256")
+  digest::digest(list(Sys.getpid(), Sys.time(), tempfile()), algo = "sha256")
 }
 
 tarshare_server_sql <- function(con, ...) {

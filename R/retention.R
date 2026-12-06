@@ -5,8 +5,7 @@
 #'   directory.
 #' @export
 tarshare_owner <- function(store = NULL) {
-  if (is.null(store) && requireNamespace("targets", quietly = TRUE) &&
-      targets::tar_active()) {
+  if (is.null(store) && targets::tar_active()) {
     store <- targets::tar_path_store()
   }
   if (!is.null(store)) {

@@ -1,12 +1,12 @@
 library(tarshare)
 
-shared_identity <- tarshare:::shared_identity
-shared_package_records <- tarshare:::shared_package_records
-shared_package_record <- tarshare:::shared_package_record
+tarshare_identity <- tarshare:::tarshare_identity
+tarshare_package_records <- tarshare:::tarshare_package_records
+tarshare_package_record <- tarshare:::tarshare_package_record
 
 identity_for <- function(command, values = list(), context = list(), seed = 0L,
                          packages = character()) {
-  shared_identity(command, list2env(values, parent = baseenv()),
+  tarshare_identity(command, list2env(values, parent = baseenv()),
                   context = context, seed = seed, packages = packages)
 }
 
@@ -61,15 +61,15 @@ identity_for <- function(command, values = list(), context = list(), seed = 0L,
   outer <- new.env(parent = baseenv())
   outer$f <- eval(quote(function(x) x + 1L), outer)
   inner <- list2env(list(f = 99, x = 1L), parent = outer)
-  before <- shared_identity(quote(f(x)), inner)
+  before <- tarshare_identity(quote(f(x)), inner)
   expect_identical(eval(quote(f(x)), inner), 2L)
   inner$f <- 100
-  expect_identical(before, shared_identity(quote(f(x)), inner))
+  expect_identical(before, tarshare_identity(quote(f(x)), inner))
   outer$f <- eval(quote(function(x) x + 2L), outer)
-  expect_false(identical(before$key, shared_identity(quote(f(x)), inner)$key))
-  before <- shared_identity(quote(list(f, f(x))), inner)
+  expect_false(identical(before$key, tarshare_identity(quote(f(x)), inner)$key))
+  before <- tarshare_identity(quote(list(f, f(x))), inner)
   inner$f <- 101
-  expect_false(identical(before$key, shared_identity(quote(list(f, f(x))), inner)$key))
+  expect_false(identical(before$key, tarshare_identity(quote(list(f, f(x))), inner)$key))
 })()
 
 # explicit context tracks methods selected by dynamic dispatch
@@ -78,9 +78,9 @@ identity_for <- function(command, values = list(), context = list(), seed = 0L,
   env$g <- eval(quote(function(x) UseMethod("g")), env)
   env$g.item <- eval(quote(function(x) unclass(x) + 1L), env)
   env$x <- structure(1L, class = "item")
-  a <- shared_identity(quote(g(x)), env, context = list(method = env$g.item))
+  a <- tarshare_identity(quote(g(x)), env, context = list(method = env$g.item))
   env$g.item <- eval(quote(function(x) unclass(x) + 2L), env)
-  b <- shared_identity(quote(g(x)), env, context = list(method = env$g.item))
+  b <- tarshare_identity(quote(g(x)), env, context = list(method = env$g.item))
   expect_false(identical(a$key, b$key))
 })()
 
@@ -98,7 +98,7 @@ identity_for <- function(command, values = list(), context = list(), seed = 0L,
     identity_for(quote(f(3L)), list(f = recursive(2L)))$key))
   env <- new.env(parent = baseenv())
   env$f <- eval(quote(function(n) if (n > 0L) f(n - 1L) else 0L), env)
-  expect_match(shared_identity(quote(f(3L)), env)$key, "^[0-9a-f]{64}$")
+  expect_match(tarshare_identity(quote(f(3L)), env)$key, "^[0-9a-f]{64}$")
 })()
 
 # source references and source locations are excluded
@@ -146,14 +146,14 @@ identity_for <- function(command, values = list(), context = list(), seed = 0L,
 
 # namespace functions and recursive installed dependencies are fingerprinted
 (function() {
-  records <- shared_package_records("vctrs")
+  records <- tarshare_package_records("vctrs")
   expect_true(all(c("vctrs", "rlang", "lifecycle", "cli", "glue") %in% names(records)))
   expect_identical(records$vctrs$Version, as.character(packageVersion("vctrs")))
   expect_true("Built" %in% names(records$vctrs))
-  original <- shared_package_records
-  altered_identity <- shared_identity
-  hook <- new.env(parent = environment(shared_identity))
-  hook$shared_package_records <- function(packages, required) {
+  original <- tarshare_package_records
+  altered_identity <- tarshare_identity
+  hook <- new.env(parent = environment(tarshare_identity))
+  hook$tarshare_package_records <- function(packages, required) {
     expect_true("stats" %in% packages)
     records <- original(packages, required)
     records$stats$RemoteSha <- "another-installation-revision"
@@ -161,7 +161,7 @@ identity_for <- function(command, values = list(), context = list(), seed = 0L,
   }
   environment(altered_identity) <- hook
   env <- list2env(list(x = 1:3), parent = baseenv())
-  a <- shared_identity(quote(stats::median(x)), env)
+  a <- tarshare_identity(quote(stats::median(x)), env)
   b <- altered_identity(quote(stats::median(x)), env)
   expect_false(identical(a$key, b$key))
   a <- identity_for(quote(f(x)), list(f = stats::median, x = 1:3))
@@ -193,13 +193,13 @@ identity_for <- function(command, values = list(), context = list(), seed = 0L,
 (function() {
   description <- list(Package = "stats", Version = "1.0", RemoteSha = "commit-one",
     Built = "R 4.5.3; x86_64-pc-linux-gnu; 2026-01-01 12:00:00 UTC; unix")
-  original <- shared_package_records
+  original <- tarshare_package_records
   key <- function(description) {
-    identity <- shared_identity
+    identity <- tarshare_identity
     hook <- new.env(parent = environment(identity))
-    hook$shared_package_records <- function(packages, required) {
+    hook$tarshare_package_records <- function(packages, required) {
       records <- original(packages, required)
-      records$stats <- shared_package_record(description)
+      records$stats <- tarshare_package_record(description)
       records
     }
     environment(identity) <- hook
@@ -226,6 +226,6 @@ identity_for <- function(command, values = list(), context = list(), seed = 0L,
   close(connection)
   env <- new.env(parent = baseenv())
   makeActiveBinding("x", function() 1L, env)
-  expect_error(shared_identity(quote(x), env), "active binding")
-  expect_error(shared_identity(quote(missing_value), env), "Cannot resolve command dependency")
+  expect_error(tarshare_identity(quote(x), env), "active binding")
+  expect_error(tarshare_identity(quote(missing_value), env), "Cannot resolve command dependency")
 })()

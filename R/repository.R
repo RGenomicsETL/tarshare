@@ -11,9 +11,6 @@
 tarshare_repository <- function(store, consistent = FALSE) {
   tarshare_store_check(store)
   tarshare_flag(consistent, "consistent")
-  if (!requireNamespace("targets", quietly = TRUE)) {
-    stop("tarshare_repository() requires the targets package.", call. = FALSE)
-  }
   targets::tar_repository_cas(
     upload = function(key, path) tarshare::tarshare_cas_upload(key, path, store),
     download = function(key, path) tarshare::tarshare_cas_download(key, path, store),
