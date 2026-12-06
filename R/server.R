@@ -49,7 +49,7 @@ tarshare_serve <- function(path = NULL, url = "tcp://127.0.0.1:0", objects = NUL
     path <- normalizePath(path, winslash = "/")
     dbdir <- file.path(path, "tarshare.duckdb")
   }
-  con <- tarshare_host()
+  con <- Rducknng::rducknng_connect()
   server <- structure(list(con = con, url = url, path = path, objects = objects,
                            service = paste0("tarshare-", tarshare_nonce())),
                       class = "tarshare_server")
@@ -131,32 +131,10 @@ tarshare_stop <- function(server) {
 }
 
 # Each server runs in its own in-memory host database, with the store file
-# attached; stopping a server detaches its files.
-#
-# ducknng finds the runtime of a database by a handle address that a later
-# database can reuse, so a new database may share the runtime, and with it the
-# servers and execution connections, of one opened earlier. Verbs then run on
-# the wrong database. Each host marks its runtime with a method; a new database
-# that already sees a marker is set aside and another is opened. Host
-# databases stay open until the R process ends, so no runtime refers to a
-# closed database.
-tarshare_hosts <- new.env(parent = emptyenv())
-
-tarshare_host <- function() {
-  for (attempt in seq_len(20L)) {
-    con <- Rducknng::rducknng_connect()
-    assign(as.character(length(tarshare_hosts) + 1L), con, envir = tarshare_hosts)
-    shared <- DBI::dbGetQuery(con, paste(
-      "SELECT count(*) AS n FROM ducknng_list_methods()",
-      "WHERE starts_with(name, 'tarshare_host_')"))$n
-    if (shared == 0) {
-      DBI::dbGetQuery(con, "SELECT ducknng_register_sql_method(?, 'SELECT 1', '{}')",
-                      params = list(paste0("tarshare_host_", tarshare_nonce())))
-      return(con)
-    }
-  }
-  tarshare_storage_error("Could not open a DuckDB database with its own ducknng runtime.")
-}
+# attached. A database that has loaded ducknng stays open until the process
+# ends, because the ducknng runtime holds connections to it, so stopping a
+# server detaches the store file to release it.
+tarshare_client <- new.env(parent = emptyenv())
 
 #' @export
 print.tarshare_server <- function(x, ...) {

@@ -28,7 +28,7 @@ Imports:
     duckdb (>= 1.5.6),
     jsonlite,
     methods,
-    Rducknng,
+    Rducknng (>= 0.1.2.9000.0.1.1),
     stats,
     targets (>= 1.11.0),
     tools,

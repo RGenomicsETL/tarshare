@@ -249,14 +249,9 @@ CanardAbsurd and of tarshare 0.1 find their functions here:
   call timeout; cancel the call or kill the worker.
 - **File results reach `targets` as paths** in the client's mirror, so workers
   of one pipeline must use the same mirror path.
-- **ducknng runtime sharing.** ducknng finds the runtime of a database by a
-  handle address that a later database can reuse; a probe saw 1 of 300 new
-  databases share an open database's runtime, and the test suite failed in 3
-  of 8 runs with verbs running on the wrong database. `tarshare_host()` marks
-  each runtime it opens and sets aside a database that sees a marker, and host
-  databases are never closed. The defect belongs in ducknng; until it is
-  fixed, other code that opens Rducknng databases in a tarshare process can
-  still share a runtime with a tarshare host.
+- **A served database stays open.** A database that has loaded ducknng is
+  open until the process ends. `tarshare_stop()` detaches the store file, so
+  the file is released, and leaves a small in-memory database behind.
 - **Clients are not authenticated.** TLS authenticates the server; anyone who
   reaches the port can publish, and reading a result deserializes it.
 

@@ -112,13 +112,12 @@ tarshare_live <- function(store) {
                              objects = store$objects)
     url <- server$url
   }
-  # Client sockets of one process share one host database; see tarshare_host().
-  client <- tarshare_hosts$client
-  if (is.null(client) || !identical(client$pid, Sys.getpid())) {
-    client <- list(con = tarshare_host(), pid = Sys.getpid())
-    assign("client", client, envir = tarshare_hosts)
+  # Client sockets of one process share one database.
+  if (!identical(tarshare_client$pid, Sys.getpid())) {
+    tarshare_client$con <- Rducknng::rducknng_connect()
+    tarshare_client$pid <- Sys.getpid()
   }
-  con <- client$con
+  con <- tarshare_client$con
   live <- list(con = con, server = server, pid = Sys.getpid(), store = store)
   opened <- FALSE
   on.exit(if (!opened) tarshare_close(live), add = TRUE)

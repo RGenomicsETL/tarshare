@@ -246,10 +246,12 @@ file inputs, branch context and seeds.
 
 ## How it works
 
-Three rules hold the system together. A published key has one result,
-accepted first and never replaced. A lease, a step record or a publication
-needs the lease, which only the connection holding it has. An object is
-deleted only when no result, step, queued call or open upload refers to it.
+Three rules hold the system together. The first step record and the first
+published result win, and a later writer is handed the winner. A lease only
+saves work: it belongs to one connection, ends when that connection closes,
+and is needed to start a step. A reader pins a result in the statement that
+finds it, and an object is deleted only when no result, step, queued call or
+open upload refers to it.
 
 The verbs (`claim`, `step_begin`, `step_record`, `publish`, `put`, `get`,
 `spawn`, `take`, `cancel`, `collect` and a few more) are SQL methods in the
