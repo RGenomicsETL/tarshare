@@ -12,7 +12,7 @@ tarshare_storage_error <- function(message, parent = NULL) {
 # Server verbs raise `error('<class>: <message>')`; ducknng wraps the text.
 tarshare_server_error <- function(text, method) {
   found <- regmatches(text, regexec("(tarshare_[a-z_]+): (.*)$", text))[[1L]]
-  if (length(found)) {
+  if (length(found) > 0L) {
     tarshare_abort(found[[2L]], found[[3L]], method = method)
   }
   tarshare_abort("tarshare_storage_error",
@@ -40,11 +40,6 @@ tarshare_seconds <- function(value, name, positive = FALSE) {
          " number of seconds.", call. = FALSE)
   }
   invisible(value)
-}
-
-tarshare_is_key <- function(key) {
-  is.character(key) && length(key) == 1L && !is.na(key) &&
-    grepl("^[0-9a-f]{64}$", key)
 }
 
 tarshare_mkdir <- function(path) {

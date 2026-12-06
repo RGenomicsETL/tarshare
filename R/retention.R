@@ -35,7 +35,7 @@ tarshare_owner <- function(store = NULL) {
 tarshare_references <- function(store) {
   tarshare_store_check(store)
   refs <- tarshare_rpc(store, "references")
-  if (!length(refs)) {
+  if (length(refs) == 0L) {
     return(data.frame(owner = character(), key = character(), object = character(),
                       format = character()))
   }

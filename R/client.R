@@ -238,7 +238,7 @@ tarshare_object_write <- function(record, root = NULL) {
     input <- file(path, "rb")
     repeat {
       bytes <- readBin(input, "raw", tarshare_chunk_size)
-      if (!length(bytes)) break
+      if (length(bytes) == 0L) break
       writeBin(bytes, output)
     }
     close(input)
@@ -255,7 +255,7 @@ tarshare_store_value <- function(store, record, root = NULL) {
 # Download an object into the mirror once, check it and unpack its files. A
 # `local` object file with the same ID is unpacked without a download.
 tarshare_fetch <- function(store, object, local = NULL) {
-  if (!tarshare_is_key(object)) tarshare_storage_error("Invalid object ID from the store.")
+  if (!grepl("^[0-9a-f]{64}$", object)) tarshare_storage_error("Invalid object ID from the store.")
   entry <- file.path(store$mirror, object)
   if (file.exists(file.path(entry, ".complete"))) {
     record <- tryCatch(readRDS(file.path(entry, "record.rds")), error = function(error) NULL)
@@ -308,7 +308,7 @@ tarshare_object_unpack <- function(file, stage) {
     remaining <- bundle$sizes[[i]]
     while (remaining > 0) {
       bytes <- readBin(input, "raw", min(remaining, tarshare_chunk_size))
-      if (!length(bytes)) {
+      if (length(bytes) == 0L) {
         close(output)
         tarshare_storage_error("A downloaded object is truncated.")
       }

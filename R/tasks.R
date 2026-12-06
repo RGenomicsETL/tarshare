@@ -74,35 +74,16 @@ tarshare_worker <- function(store, handlers, calls = Inf, idle = Inf) {
 
 tarshare_worker_call <- function(store, call, handler) {
   input <- tarshare_fetch(store, call$input)$record$value
-  failure <- NULL
-  value <- withCallingHandlers(
-    tryCatch(
-      tarshare_with_run(store, call$key, handler(input)),
-      tarshare_lease_lost = function(condition) {
-        failure <<- condition
-        NULL
-      },
-      error = function(condition) {
-        failure <<- condition
-        NULL
-      }
-    ),
-    tarshare_event = function(condition) NULL
-  )
-  if (inherits(failure, "tarshare_lease_lost")) return(invisible(NULL))
-  if (is.null(failure)) {
-    failure <- tryCatch({
-      tarshare_assert_value(value)
-      object <- tarshare_store_value(store, list(schema = 1L, format = "rds", value = value))
-      tarshare_rpc(store, "publish", list(key = call$key, object = object, format = "rds",
-                                          owner = NULL))
-      NULL
-    }, tarshare_lease_lost = function(condition) condition,
-    error = function(condition) condition)
-    if (is.null(failure) || inherits(failure, "tarshare_lease_lost")) {
-      return(invisible(NULL))
-    }
-  }
+  # A lost lease means the call was cancelled or taken over: drop the attempt.
+  failure <- tryCatch({
+    value <- tarshare_with_run(store, call$key, handler(input))
+    tarshare_assert_value(value)
+    object <- tarshare_store_value(store, list(schema = 1L, format = "rds", value = value))
+    tarshare_rpc(store, "publish", list(key = call$key, object = object, format = "rds",
+                                        owner = NULL))
+    NULL
+  }, error = function(condition) condition)
+  if (is.null(failure) || inherits(failure, "tarshare_lease_lost")) return(invisible(NULL))
   tryCatch(
     tarshare_rpc(store, "fail", list(key = call$key, error = conditionMessage(failure))),
     tarshare_lease_lost = function(condition) NULL
@@ -147,7 +128,7 @@ tarshare_await <- function(store, key, timeout = Inf) {
 tarshare_calls <- function(store) {
   tarshare_store_check(store)
   calls <- tarshare_rpc(store, "calls")
-  if (!length(calls)) {
+  if (length(calls) == 0L) {
     return(data.frame(key = character(), name = character(), state = character(),
                       attempts = integer(), max_attempts = integer(), error = character()))
   }

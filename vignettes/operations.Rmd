@@ -217,6 +217,7 @@ tarshare_calls(store)[c("name", "state", "attempts")]
 ```
 
 ```{r, include = FALSE}
+tar_option_reset()
 tarshare_disconnect(store)
 tarshare_stop(server)
 Sys.unsetenv(c("TARSHARE_URL", "TAR_ASK"))
