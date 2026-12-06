@@ -99,8 +99,19 @@ including its own catalog file, and cannot keep its catalog file in a bucket.
 Small inserts stay inline in the catalog unless
 `data_inlining_row_limit` is 0 for the table.
 
-A server whose index must also survive the loss of its disk needs the DuckLake
-catalog and the index in PostgreSQL; that is later work.
+Put-if-absent does not need a primary key. In a DuckLake,
+`MERGE INTO ... WHEN NOT MATCHED THEN INSERT` keeps the first row, and when two
+processes race on one key through a shared catalog, one commit fails and one
+row remains. `INSERT ... ON CONFLICT` and `INSERT OR IGNORE` need a constraint
+and are refused. The index stays a plain DuckDB file all the same: each write
+to a DuckLake table is a snapshot, and the index changes on every verb.
+
+The DuckLake catalog can be a DuckDB file, a SQLite file, or a DuckDB served
+over Quack: `ATTACH 'ducklake:quack:host:port'` worked from two client
+processes, with the Parquet written by the client. ducknng cannot be a
+catalog, because DuckLake needs an attachable database and the C extension API
+cannot register one. A server whose index must survive the loss of its disk
+puts the catalog and the index in PostgreSQL; that is later work.
 
 ## Specification
 
