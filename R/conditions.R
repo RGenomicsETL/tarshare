@@ -61,7 +61,7 @@ tarshare_file_hash <- function(path) {
 
 tarshare_event <- function(event, key) {
   message(structure(
-    list(message = paste0("tarshare ", event, " ", substr(key, 1L, 12L), "\n"),
+    list(message = paste0("tarshare ", event, "\n"),
          call = NULL, event = event, key = key),
     class = c("tarshare_event", "message", "condition")
   ))
