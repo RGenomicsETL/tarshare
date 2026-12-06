@@ -1,18 +1,20 @@
 Package: tarshare
-Title: Share Computation Results Across 'targets' Pipelines
+Title: Durable Results for 'targets' Pipelines
 Version: 0.1.0.9000
 Authors@R: c(
     person("Sounkou Mahamane", "Toure", email = "sounkoutoure@gmail.com",
            role = c("aut", "cre")),
     person("RGenomicsETL", role = "cph"))
-Description: Reuse computations across independent 'targets' stores through an
-    opt-in target factory and a shared filesystem cache. Computation keys include
-    code, referenced values and helper functions, package identities, execution
-    context, and a reproducible random seed. Supports ordinary R values and
-    complete file bundles, immutable input identities, coordinated writers, and
-    atomic publication. A cache directory can also be served to hosts without a
-    shared filesystem over 'nanonext'. Uses public 'targets' interfaces without
-    editing pipeline metadata.
+Description: Gives 'targets' pipelines results that outlive the pipeline that
+    made them. A target declared with the opt-in factory is keyed by what it
+    computes: its code, the values and helper functions it refers to, package
+    identities, declared execution context and a reproducible random seed. The
+    result is computed once across independent stores, projects and target
+    names, and kept in a cache directory or in a store served to other hosts
+    over 'nanonext', with put-if-absent publication, leases bound to the client
+    connection and explicit owner-based retention. Supports R values and
+    complete file bundles. Uses public 'targets' interfaces without editing
+    pipeline metadata.
 License: GPL-3
 URL: https://rgenomicsetl.github.io/tarshare/, https://github.com/RGenomicsETL/tarshare
 BugReports: https://github.com/RGenomicsETL/tarshare/issues

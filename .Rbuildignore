@@ -10,3 +10,4 @@
 ^pkgdown$
 ^vignettes/\.gitignore$
 ^design$
+^man/figures/logo\.R$
