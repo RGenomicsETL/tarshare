@@ -122,6 +122,10 @@ library(tarshare)
 (function() {
   roots <- character()
   on.exit(unlink(roots, recursive = TRUE))
+  # The stores read below are built here, so their CAS code is trusted.
+  ask <- Sys.getenv("TAR_ASK", unset = NA)
+  Sys.setenv(TAR_ASK = "false")
+  on.exit(if (is.na(ask)) Sys.unsetenv("TAR_ASK") else Sys.setenv(TAR_ASK = ask), add = TRUE)
   for (backend in c("shared", "moving")) {
     root <- tempfile("tarshare-cas-pipeline-")
     roots <- c(roots, root)

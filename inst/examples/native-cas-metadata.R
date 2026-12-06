@@ -28,6 +28,11 @@ native_cas_metadata_example <- function(root = tempfile("native-cas-example-")) 
   dir.create(second)
   stopifnot(file.copy(file.path(first, "meta"), second, recursive = TRUE))
   run(second)
+  # targets asks before running CAS code saved in a store. This store was just
+  # built from the script above, so it is trusted for this read.
+  ask <- Sys.getenv("TAR_ASK", unset = NA)
+  Sys.setenv(TAR_ASK = "false")
+  on.exit(if (is.na(ask)) Sys.unsetenv("TAR_ASK") else Sys.setenv(TAR_ASK = ask))
   stopifnot(identical(targets::tar_read_raw("result", store = second), 42L),
             identical(readLines(counter), "computed"))
   list(root = root, stores = c(first, second), computations = length(readLines(counter)))

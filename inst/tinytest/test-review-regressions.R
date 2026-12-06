@@ -94,6 +94,10 @@ library(tarshare)
   root <- tempfile("tarshare-native-owners-")
   dir.create(root)
   on.exit(unlink(root, recursive = TRUE))
+  # The stores read below are built here, so their CAS code is trusted.
+  ask <- Sys.getenv("TAR_ASK", unset = NA)
+  Sys.setenv(TAR_ASK = "false")
+  on.exit(if (is.na(ask)) Sys.unsetenv("TAR_ASK") else Sys.setenv(TAR_ASK = ask), add = TRUE)
   script <- file.path(root, "_targets.R")
   path <- file.path(root, "cache")
   pipeline <- bquote({
