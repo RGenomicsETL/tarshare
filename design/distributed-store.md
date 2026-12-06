@@ -96,39 +96,12 @@ timeout: 300 s (option `tarshare.request_timeout`).
 
 ## Specification
 
-[`spec/TarshareStore.tla`](spec/TarshareStore.tla) models one store and its
-clients. Clients claim, compute, upload, publish and download. The model
-includes crashes, connection drops that leave the client running, server
-restarts, operator releases, and collection with no quiescence precondition.
-Computation is nondeterministic, so two clients computing one key may produce
-different objects. The checked properties:
-
-| Property | Meaning |
-|---|---|
-| `ActionsHaveObjects` | an action always names a committed object |
-| `PinsHold` | a pinned key always has its action |
-| `FetchSafe` | a client sent to download an object finds it |
-| `OneResult` | while a consumer's pin stands, the key resolves to what it delivered |
-| `LeaseOnLiveConnection` | leases are held only over live connections |
-| `SingleFlight` | a key is recomputed only after a lease was lost unpublished or its action collected |
-| `Completes` (liveness) | every client that does not crash returns a result |
-
-TLC checks all of them with 3 clients, 2 keys, 2 possible results, one
-connection drop or restart, and one collection: 1,219,652 distinct states, no
-error. [`spec/check.sh`](spec/check.sh) also seeds four bugs and confirms that
-each is caught:
-
-| Seeded bug | Caught by |
-|---|---|
-| a hit that does not pin | `FetchSafe` |
-| publication that overwrites | `OneResult` |
-| publication without the committed-object check | `ActionsHaveObjects` |
-| a crashed client keeping its lease | `Completes` |
-
-Run with `TLA2TOOLS=/path/to/tla2tools.jar sh design/spec/check.sh` (TLC 1.8.0).
-The model is at the protocol level: one server step per request, as the
-single-threaded server provides. Bytes, chunking and hashing are left to
-`test-store.R`, whose blocks are named after these properties.
+[`spec/TarshareStore.tla`](spec/TarshareStore.tla) models the protocol; its properties
+and the configurations TLC checks are listed in
+[`durable-merge.md`](durable-merge.md#specification). The model also covers
+steps and awaiters, which this store does not implement. Bytes, chunking and
+hashing are left to `test-store.R`, whose blocks are named after the
+properties.
 
 ## ducknng, DuckDB 2.0 and Quack
 

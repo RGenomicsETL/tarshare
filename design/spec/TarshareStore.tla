@@ -1,21 +1,29 @@
 ---------------------------- MODULE TarshareStore ----------------------------
 (***************************************************************************)
-(* The smallest model of the tarshare store protocol in                    *)
-(* design/distributed-store.md: one server, clients that look a key up,    *)
-(* compute, upload and publish, single-flight leases bound to a client's   *)
-(* connection, put-if-absent publication, owner pins, and collection that  *)
-(* runs while clients are active.                                          *)
+(* The smallest model of the tarshare protocol in design/durable-merge.md:  *)
+(* one server that clients connect to. A client claims a key, runs the     *)
+(* call's step, computes, uploads and publishes. Awaiters only wait for a  *)
+(* key and fetch it. Leases are single-flight and bound to a client's      *)
+(* connection. Step records and publication are put-if-absent. Owners pin  *)
+(* what they read, and collection runs while clients are active.           *)
 (*                                                                         *)
-(* Results are nondeterministic: two computations of the same key may      *)
-(* produce different objects. That is what makes "every consumer sees one *)
-(* result" a property to check rather than a tautology.                    *)
+(* Correctness rests on put-if-absent; the lease only avoids repeated      *)
+(* work. Results and step values are nondeterministic: two runs of the     *)
+(* same key may produce different objects. That is what makes "every      *)
+(* consumer sees one result" a property to check rather than a tautology.  *)
 (*                                                                         *)
-(* Each server-side step (Claim, PutEnd, Publish, GC, a connection drop)   *)
-(* is atomic because the server handles one request at a time.            *)
+(* A step is a side effect whose value is recorded. A crash between the    *)
+(* effect and its record repeats the effect: effects happen at least once, *)
+(* records exactly once. EffectOnce bounds the repeats by the leases lost  *)
+(* before the record.                                                      *)
+(*                                                                         *)
+(* Each server-side step (Claim, StepBegin, Record, PutEnd, Publish, GC, a *)
+(* connection drop) is atomic: one statement in one transaction.           *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Clients,   \* client processes; each is also its own retention owner
+          Awaiters,  \* clients that never compute: they wait for a key
           Keys,      \* computation keys
           Objects,   \* possible result objects (content ids)
           None,      \* a model value distinct from all of the above
@@ -34,16 +42,21 @@ VARIABLES
   result,     \* client -> object it computed, or None
   want,       \* client -> object it was told to download, or None
   delivered,  \* client -> object it returned to its caller, or None
+  step,       \* server: key -> recorded step value of the open call, or None
+  seen,       \* client -> step value it holds, or None
   computes,   \* ghost: key -> computations started
   drops,      \* ghost: key -> leases dropped unpublished, plus actions collected
+  effects,    \* ghost: key -> step effects executed
+  reopens,    \* ghost: key -> leases dropped before the record, plus actions collected
   blips,      \* bound counter
   gcs         \* bound counter
 
+stepvars == <<step, seen, effects, reopens>>
 vars == <<actions, committed, staged, lease, pins, conn, pc, key, result, want,
-          delivered, computes, drops, blips, gcs>>
+          delivered, computes, drops, blips, gcs, stepvars>>
 
-States == {"idle", "waiting", "computing", "computed", "uploading", "uploaded",
-           "fetching", "done", "crashed"}
+States == {"idle", "waiting", "stepping", "effect", "recording", "computing",
+           "computed", "uploading", "uploaded", "fetching", "done", "crashed"}
 Finished == {"done", "crashed"}
 Opt(S) == S \cup {None}
 
@@ -59,6 +72,8 @@ TypeOK ==
   /\ result \in [Clients -> Opt(Objects)]
   /\ want \in [Clients -> Opt(Objects)]
   /\ delivered \in [Clients -> Opt(Objects)]
+  /\ step \in [Keys -> Opt(Objects)]
+  /\ seen \in [Clients -> Opt(Objects)]
 
 Init ==
   /\ actions = [k \in Keys |-> None]
@@ -72,8 +87,12 @@ Init ==
   /\ result = [c \in Clients |-> None]
   /\ want = [c \in Clients |-> None]
   /\ delivered = [c \in Clients |-> None]
+  /\ step = [k \in Keys |-> None]
+  /\ seen = [c \in Clients |-> None]
   /\ computes = [k \in Keys |-> 0]
   /\ drops = [k \in Keys |-> 0]
+  /\ effects = [k \in Keys |-> 0]
+  /\ reopens = [k \in Keys |-> 0]
   /\ blips = 0
   /\ gcs = 0
 
@@ -81,12 +100,15 @@ Init ==
 \* that client's leases and its unfinished upload. Nothing else.
 DropLeasesOf(S) == [k \in Keys |-> IF lease[k] \in S THEN None ELSE lease[k]]
 DroppedCount(S) == [k \in Keys |-> drops[k] + IF lease[k] \in S THEN 1 ELSE 0]
+ReopenedCount(S) ==
+  [k \in Keys |-> reopens[k] + IF lease[k] \in S /\ step[k] = None THEN 1 ELSE 0]
 
 -----------------------------------------------------------------------------
 \* CLAIM key format owner. A hit pins in the same step; a miss takes the
 \* lease if it is free; otherwise the client is told BUSY and polls again.
 Claim(c) ==
   LET k == key[c] IN
+  /\ c \notin Awaiters
   /\ pc[c] \in {"idle", "waiting"} /\ conn[c]
   /\ IF actions[k] # None
        THEN /\ pins' = pins \cup {<<c, k>>}
@@ -95,22 +117,81 @@ Claim(c) ==
             /\ UNCHANGED lease
        ELSE IF lease[k] = None
          THEN /\ lease' = [lease EXCEPT ![k] = c]
-              /\ pc' = [pc EXCEPT ![c] = "computing"]
+              /\ pc' = [pc EXCEPT ![c] = "stepping"]
               /\ UNCHANGED <<pins, want>>
          ELSE /\ pc' = [pc EXCEPT ![c] = "waiting"]
               /\ UNCHANGED <<pins, want, lease>>
   /\ UNCHANGED <<actions, committed, staged, conn, key, result, delivered,
-                 computes, drops, blips, gcs>>
+                 computes, drops, blips, gcs, stepvars>>
 
-\* The client evaluates the command. It needs no connection and sends no
-\* heartbeat; its lease lives as long as its connection does.
+\* AWAIT key owner. An awaiter never takes the lease: a hit pins in the same
+\* step, a miss polls again.
+Await(c) ==
+  LET k == key[c] IN
+  /\ c \in Awaiters
+  /\ pc[c] \in {"idle", "waiting"} /\ conn[c]
+  /\ IF actions[k] # None
+       THEN /\ pins' = pins \cup {<<c, k>>}
+            /\ want' = [want EXCEPT ![c] = actions[k]]
+            /\ pc' = [pc EXCEPT ![c] = "fetching"]
+       ELSE /\ pc' = [pc EXCEPT ![c] = "waiting"]
+            /\ UNCHANGED <<pins, want>>
+  /\ UNCHANGED <<actions, committed, staged, lease, conn, key, result, delivered,
+                 computes, drops, blips, gcs, stepvars>>
+
+\* STEP_BEGIN key. Only the lease holder may start a step: a client that
+\* lost its lease, or whose key was published meanwhile, claims again. A
+\* recorded step is replayed, not run.
+StepBegin(c) ==
+  LET k == key[c] IN
+  /\ pc[c] = "stepping" /\ conn[c]
+  /\ IF actions[k] # None \/ lease[k] # c
+       THEN /\ pc' = [pc EXCEPT ![c] = "idle"]
+            /\ UNCHANGED seen
+       ELSE IF step[k] # None
+         THEN /\ seen' = [seen EXCEPT ![c] = step[k]]
+              /\ pc' = [pc EXCEPT ![c] = "computing"]
+         ELSE /\ pc' = [pc EXCEPT ![c] = "effect"]
+              /\ UNCHANGED seen
+  /\ UNCHANGED <<actions, committed, staged, lease, pins, conn, key, result,
+                 want, delivered, computes, drops, blips, gcs, step, effects,
+                 reopens>>
+
+\* The client performs the step's side effect. It needs no connection.
+Effect(c) ==
+  /\ pc[c] = "effect"
+  /\ \E o \in Objects : seen' = [seen EXCEPT ![c] = o]
+  /\ effects' = [effects EXCEPT ![key[c]] = @ + 1]
+  /\ pc' = [pc EXCEPT ![c] = "recording"]
+  /\ UNCHANGED <<actions, committed, staged, lease, pins, conn, key, result,
+                 want, delivered, computes, drops, blips, gcs, step, reopens>>
+
+\* STEP_RECORD key value. Put-if-absent: the first record wins and the
+\* caller continues with the winner. A published key has no open call.
+Record(c) ==
+  LET k == key[c]
+      winner == IF step[k] = None THEN seen[c] ELSE step[k]
+  IN
+  /\ pc[c] = "recording" /\ conn[c]
+  /\ IF actions[k] # None
+       THEN /\ seen' = [seen EXCEPT ![c] = None]
+            /\ pc' = [pc EXCEPT ![c] = "idle"]
+            /\ UNCHANGED step
+       ELSE /\ step' = [step EXCEPT ![k] = winner]
+            /\ seen' = [seen EXCEPT ![c] = winner]
+            /\ pc' = [pc EXCEPT ![c] = "computing"]
+  /\ UNCHANGED <<actions, committed, staged, lease, pins, conn, key, result,
+                 want, delivered, computes, drops, blips, gcs, effects, reopens>>
+
+\* The client evaluates the rest of the command. It needs no connection and
+\* sends no heartbeat; its lease lives as long as its connection does.
 Compute(c) ==
   /\ pc[c] = "computing"
   /\ \E o \in Objects : result' = [result EXCEPT ![c] = o]
   /\ computes' = [computes EXCEPT ![key[c]] = @ + 1]
   /\ pc' = [pc EXCEPT ![c] = "computed"]
   /\ UNCHANGED <<actions, committed, staged, lease, pins, conn, key, want,
-                 delivered, drops, blips, gcs>>
+                 delivered, drops, blips, gcs, stepvars>>
 
 \* HAVE, then PUT_BEGIN when the server lacks the object.
 Upload(c) ==
@@ -121,7 +202,7 @@ Upload(c) ==
        ELSE /\ staged' = [staged EXCEPT ![c] = result[c]]
             /\ pc' = [pc EXCEPT ![c] = "uploading"]
   /\ UNCHANGED <<actions, committed, lease, pins, conn, key, result, want,
-                 delivered, computes, drops, blips, gcs>>
+                 delivered, computes, drops, blips, gcs, stepvars>>
 
 \* PUT_END: verify and commit. If the connection dropped meanwhile, the stage
 \* is gone and the client starts the upload again.
@@ -134,11 +215,12 @@ PutEnd(c) ==
             /\ staged' = [staged EXCEPT ![c] = None]
             /\ pc' = [pc EXCEPT ![c] = "uploaded"]
   /\ UNCHANGED <<actions, lease, pins, conn, key, result, want, delivered,
-                 computes, drops, blips, gcs>>
+                 computes, drops, blips, gcs, stepvars>>
 
 \* PUBLISH key object format owner. Refused unless the object is committed
 \* (a collection may have removed it: upload again). Put-if-absent: an
-\* earlier winner is kept and the caller must deliver the winner.
+\* earlier winner is kept and the caller must deliver the winner. Publication
+\* closes the call: its step record and its lease go in the same step.
 Publish(c) ==
   LET k == key[c]
       winner == IF actions[k] = None THEN result[c] ELSE actions[k]
@@ -146,10 +228,12 @@ Publish(c) ==
   /\ pc[c] = "uploaded" /\ conn[c]
   /\ IF result[c] \notin committed
        THEN /\ pc' = [pc EXCEPT ![c] = "computed"]
-            /\ UNCHANGED <<actions, lease, pins, want, delivered>>
+            /\ UNCHANGED <<actions, lease, pins, want, delivered, step, seen>>
        ELSE /\ actions' = [actions EXCEPT ![k] = winner]
             /\ pins' = pins \cup {<<c, k>>}
-            /\ lease' = IF lease[k] = c THEN [lease EXCEPT ![k] = None] ELSE lease
+            /\ lease' = [lease EXCEPT ![k] = None]
+            /\ step' = [step EXCEPT ![k] = None]
+            /\ seen' = [seen EXCEPT ![c] = None]
             /\ IF winner = result[c]
                  THEN /\ delivered' = [delivered EXCEPT ![c] = winner]
                       /\ pc' = [pc EXCEPT ![c] = "done"]
@@ -157,7 +241,8 @@ Publish(c) ==
                  ELSE /\ want' = [want EXCEPT ![c] = winner]
                       /\ pc' = [pc EXCEPT ![c] = "fetching"]
                       /\ UNCHANGED delivered
-  /\ UNCHANGED <<committed, staged, conn, key, result, computes, drops, blips, gcs>>
+  /\ UNCHANGED <<committed, staged, conn, key, result, computes, drops, blips, gcs,
+                 effects, reopens>>
 
 \* MANIFEST and GET_CHUNK. FetchSafe below asserts the object is still there.
 Fetch(c) ==
@@ -165,7 +250,7 @@ Fetch(c) ==
   /\ delivered' = [delivered EXCEPT ![c] = want[c]]
   /\ pc' = [pc EXCEPT ![c] = "done"]
   /\ UNCHANGED <<actions, committed, staged, lease, pins, conn, key, result,
-                 want, computes, drops, blips, gcs>>
+                 want, computes, drops, blips, gcs, stepvars>>
 
 -----------------------------------------------------------------------------
 \* Failures and maintenance.
@@ -176,9 +261,10 @@ Crash(c) ==
   /\ conn' = [conn EXCEPT ![c] = FALSE]
   /\ lease' = DropLeasesOf({c})
   /\ drops' = DroppedCount({c})
+  /\ reopens' = ReopenedCount({c})
   /\ staged' = [staged EXCEPT ![c] = None]
   /\ UNCHANGED <<actions, committed, pins, key, result, want, delivered,
-                 computes, blips, gcs>>
+                 computes, blips, gcs, step, seen, effects>>
 
 \* The connection drops while the client keeps running: it loses its lease
 \* and may go on computing without one.
@@ -187,36 +273,38 @@ Blip(c) ==
   /\ conn' = [conn EXCEPT ![c] = FALSE]
   /\ lease' = DropLeasesOf({c})
   /\ drops' = DroppedCount({c})
+  /\ reopens' = ReopenedCount({c})
   /\ staged' = [staged EXCEPT ![c] = None]
   /\ blips' = blips + 1
   /\ UNCHANGED <<actions, committed, pins, pc, key, result, want, delivered,
-                 computes, gcs>>
+                 computes, gcs, step, seen, effects>>
 
-\* The server restarts: disk state (actions, objects, pins) survives;
-\* in-memory leases and uploads do not, and every connection drops.
+\* The server restarts: stored state (actions, objects, pins, step records)
+\* survives; leases and uploads do not, and every connection drops.
 ServerRestart ==
   /\ blips < MaxBlips
   /\ conn' = [c \in Clients |-> FALSE]
   /\ lease' = DropLeasesOf(Clients)
   /\ drops' = DroppedCount(Clients)
+  /\ reopens' = ReopenedCount(Clients)
   /\ staged' = [c \in Clients |-> None]
   /\ blips' = blips + 1
   /\ UNCHANGED <<actions, committed, pins, pc, key, result, want, delivered,
-                 computes, gcs>>
+                 computes, gcs, step, seen, effects>>
 
 Reconnect(c) ==
   /\ ~conn[c] /\ pc[c] # "crashed"
   /\ conn' = [conn EXCEPT ![c] = TRUE]
   /\ UNCHANGED <<actions, committed, staged, lease, pins, pc, key, result, want,
-                 delivered, computes, drops, blips, gcs>>
+                 delivered, computes, drops, blips, gcs, stepvars>>
 
-\* RELEASE owner, quiescent = TRUE: the operator asserts the owner is finished.
+\* RELEASE owner: the owner is finished and drops its pins.
 Release(c) ==
   /\ pc[c] \in Finished
   /\ \E p \in pins : p[1] = c
   /\ pins' = {p \in pins : p[1] # c}
   /\ UNCHANGED <<actions, committed, staged, lease, conn, pc, key, result, want,
-                 delivered, computes, drops, blips, gcs>>
+                 delivered, computes, drops, blips, gcs, stepvars>>
 
 \* GC, with no quiescence precondition: unpinned actions go, then every
 \* object no remaining action reaches. Uploads in progress are not committed
@@ -230,15 +318,19 @@ GC ==
   /\ committed' = {next[k] : k \in Keys} \ {None}
   /\ drops' = [k \in Keys |->
                  drops[k] + IF actions[k] # None /\ k \notin kept THEN 1 ELSE 0]
+  /\ reopens' = [k \in Keys |->
+                   reopens[k] + IF actions[k] # None /\ k \notin kept THEN 1 ELSE 0]
   /\ gcs' = gcs + 1
   /\ UNCHANGED <<staged, lease, pins, conn, pc, key, result, want, delivered,
-                 computes, blips>>
+                 computes, blips, step, seen, effects>>
 
-Terminated == \A c \in Clients : pc[c] \in Finished
+Workers == Clients \ Awaiters
+Terminated == \A c \in Workers : pc[c] \in Finished
 
 Next ==
   \/ \E c \in Clients :
-       \/ Claim(c) \/ Compute(c) \/ Upload(c) \/ PutEnd(c) \/ Publish(c)
+       \/ Claim(c) \/ Await(c) \/ StepBegin(c) \/ Effect(c) \/ Record(c)
+       \/ Compute(c) \/ Upload(c) \/ PutEnd(c) \/ Publish(c)
        \/ Fetch(c) \/ Crash(c) \/ Blip(c) \/ Reconnect(c) \/ Release(c)
   \/ ServerRestart
   \/ GC
@@ -246,7 +338,9 @@ Next ==
 
 Fairness ==
   \A c \in Clients :
-    /\ WF_vars(Claim(c)) /\ WF_vars(Compute(c)) /\ WF_vars(Upload(c))
+    /\ WF_vars(Claim(c)) /\ WF_vars(Await(c)) /\ WF_vars(StepBegin(c))
+    /\ WF_vars(Effect(c)) /\ WF_vars(Record(c))
+    /\ WF_vars(Compute(c)) /\ WF_vars(Upload(c))
     /\ WF_vars(PutEnd(c)) /\ WF_vars(Publish(c)) /\ WF_vars(Fetch(c))
     /\ WF_vars(Reconnect(c))
 
@@ -281,9 +375,29 @@ LeaseOnLiveConnection ==
 \* unpublished or its action was collected.
 SingleFlight == \A k \in Keys : computes[k] <= 1 + drops[k]
 
-Safety == TypeOK /\ ActionsHaveObjects /\ PinsHold /\ FetchSafe /\ OneResult
-          /\ LeaseOnLiveConnection /\ SingleFlight
+\* A key is open (leased, with step records) or published, never both.
+OpenOrPublished ==
+  \A k \in Keys : actions[k] # None => lease[k] = None /\ step[k] = None
 
-\* Liveness: every client that does not crash returns a result.
+\* The lease holder works from the recorded step value: a record never
+\* changes under it.
+StepAgreement ==
+  \A c \in Clients :
+    (lease[key[c]] = c /\ seen[c] # None /\ pc[c] # "recording")
+      => seen[c] = step[key[c]]
+
+\* A step's effect runs again only after a lease was lost before the record
+\* was written, or the action was collected.
+EffectOnce == \A k \in Keys : effects[k] <= 1 + reopens[k]
+
+Safety == TypeOK /\ ActionsHaveObjects /\ PinsHold /\ FetchSafe /\ OneResult
+          /\ LeaseOnLiveConnection /\ SingleFlight /\ OpenOrPublished
+          /\ StepAgreement /\ EffectOnce
+
+\* Liveness: every worker that does not crash returns a result, and an
+\* awaiter whose key stays published fetches it.
 Completes == <>Terminated
+AwaitersServed ==
+  \A c \in Awaiters :
+    <>[](actions[key[c]] # None) => <>(pc[c] \in Finished)
 =============================================================================
