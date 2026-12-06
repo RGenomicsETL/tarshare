@@ -4,6 +4,7 @@ library(tarshare)
 
 example_root <- tempfile("tarshare-stores-")
 dir.create(example_root)
+example_root <- normalizePath(example_root, winslash = "/")
 cache_path <- file.path(example_root, "cache")
 counter_path <- file.path(example_root, "computations.txt")
 
