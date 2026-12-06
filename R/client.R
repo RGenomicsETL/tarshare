@@ -55,7 +55,7 @@ tarshare_connect <- function(url = NULL, path = NULL, mirror = NULL, tls = NULL,
   store <- list(url = url, path = path, objects = objects,
                 mirror = normalizePath(mirror, winslash = "/"), tls = tls,
                 timeout = timeout, poll = poll, verify = verify)
-  store$id <- digest::digest(store[c("url", "path", "objects", "tls")], algo = "sha256")
+  store$id <- digest::digest(store, algo = "sha256")
   structure(store, class = "tarshare_store")
 }
 
