@@ -1,3 +1,5 @@
+source("helper-tarshare.R")
+
 # Task calls: spawn, worker, await, attempts and cancellation.
 
 # spawning is idempotent per key and keeps a completed result

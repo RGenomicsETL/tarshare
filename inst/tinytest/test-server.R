@@ -1,3 +1,5 @@
+source("helper-tarshare.R")
+
 # Server restart, DuckLake object stores, TLS and listen URL checks.
 
 # a restarted server keeps results and step records; leases do not survive

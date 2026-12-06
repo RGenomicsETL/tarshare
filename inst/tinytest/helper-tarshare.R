@@ -1,4 +1,4 @@
-# Shared fixtures. A "path" store runs its server in this process over
+# Shared fixtures, sourced by the test files. A "path" store runs its server in this process over
 # inproc://; a "served" store is a tarshare_serve() listener on loopback TCP,
 # also in this process, which child processes reach through its URL.
 

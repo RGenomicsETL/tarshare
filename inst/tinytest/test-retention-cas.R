@@ -1,3 +1,5 @@
+source("helper-tarshare.R")
+
 # Two owners pin one result independently; collection removes a result only
 # when no owner pins it, and an object only when nothing refers to it.
 for_each_store(function(fixture) {

@@ -10,19 +10,19 @@
 
 
 
-tarshare gives [`targets`](https://docs.ropensci.org/targets/) pipelines
-results that outlive the pipeline that made them. A target declared with
-`tar_shared()` is keyed by what it computes, not by its name or its store, and
-is computed once across every pipeline that shares the cache.
+tarshare computes an R command once per key, across processes, projects and
+hosts, and keeps the result in a store. The key covers what the command
+computes, not where it runs or what it is called, so two
+[`targets`](https://docs.ropensci.org/targets/) pipelines that declare the same
+work under different names share one result. A command can record durable
+steps: if the process running it dies, the next process to ask for the key
+resumes after the last recorded step. The same store runs a queue of task
+calls for worker processes.
 
-The aim is durable targets with durable execution: a running computation that
-also outlives the R process that started it. Today tarshare provides durable
-results, from a shared directory or from a store that serves one to other
-hosts. Durable execution, a DuckDB server reached over
-[ducknng](https://github.com/RGenomicsETL/ducknng) that owns calls, leases and
-checkpoints and runs R handlers through
-[Rducks](https://github.com/RGenomicsETL/Rducks), is designed in
-[`design/durable-merge.md`](design/durable-merge.md) and not yet in the package.
+The store is a DuckDB database served over NNG by the
+[ducknng](https://github.com/RGenomicsETL/ducknng) extension. Each protocol
+verb is a SQL statement in that database, and a lease on a key belongs to the
+client connection that took it.
 
 ## Installation
 
@@ -32,11 +32,11 @@ install.packages("tarshare", repos = c("https://rgenomicsetl.r-universe.dev", "h
 
 ## A shared target
 
-Point pipelines at one cache and declare the expensive step with `tar_shared()`
-in place of `tar_target()`. Here are two projects, run in a temporary
-directory. They keep separate stores and name the target differently.
-`summarise_values()` appends a line to `runs.txt` each time it really runs; the
-key does not see that file, so it does not change the key.
+Point pipelines at one store and declare the expensive step with
+`tar_shared()` in place of `tar_target()`. Here are two projects, run in a
+temporary directory. They keep separate `targets` stores and name the target
+differently. `summarise_values()` appends a line to `runs.txt` each time it
+really runs; the key does not see that file.
 
 
 ``` r
@@ -44,27 +44,27 @@ library(targets)
 
 tar_script({
   library(tarshare)
-  cache <- shared_cache("cache")
+  store <- tarshare_connect(path = "shared")
   summarise_values <- function(x) {
     write("run", "runs.txt", append = TRUE)
     c(mean = mean(x), spread = stats::sd(x))
   }
   list(
     tar_target(values, c(3, 5, 8, 13)),
-    tar_shared(summary, summarise_values(values), cache)
+    tar_shared(summary, summarise_values(values), store)
   )
 }, script = "project_a.R", ask = FALSE)
 
 tar_script({
   library(tarshare)
-  cache <- shared_cache("cache")
+  store <- tarshare_connect(path = "shared")
   summarise_values <- function(x) {
     write("run", "runs.txt", append = TRUE)
     c(mean = mean(x), spread = stats::sd(x))
   }
   list(
     tar_target(values, c(3, 5, 8, 13)),
-    tar_shared(renamed_summary, summarise_values(values), cache)
+    tar_shared(renamed_summary, summarise_values(values), store)
   )
 }, script = "project_b.R", ask = FALSE)
 
@@ -72,7 +72,7 @@ tar_make(script = "project_a.R", store = "store_a", reporter = "silent", callr_f
 tar_make(script = "project_b.R", store = "store_b", reporter = "silent", callr_function = NULL)
 ```
 
-Both stores hold the result, and it was computed once:
+Both `targets` stores hold the result, and it was computed once:
 
 
 ``` r
@@ -87,27 +87,123 @@ readLines("runs.txt")
 ```
 
 `targets` still schedules the target, tracks its dependencies and invalidates
-it as usual. Only the command is skipped on a hit.
+it as usual. Only the command is skipped when the store has the result.
 
 ## Outside targets
 
-`shared_run()` is the same lookup for scripts and functions:
+`tarshare_run()` is the same lookup for scripts and functions. A store given
+by `path` runs inside the R process that opens it:
 
 
 ``` r
 library(tarshare)
-cache <- shared_cache("cache")
+store <- tarshare_connect(path = "shared")
 slow_square <- function(x) {
   write("run", "squares.txt", append = TRUE)
   x^2
 }
-shared_run(slow_square(1:4), cache)
+tarshare_run(slow_square(1:4), store)
 #> [1]  1  4  9 16
-shared_run(slow_square(1:4), cache)
+tarshare_run(slow_square(1:4), store)
 #> [1]  1  4  9 16
 readLines("squares.txt")
 #> [1] "run"
 ```
+
+## A served store
+
+Several processes, or hosts, share a store through `tarshare_serve()`. The
+server runs on threads of the R process that starts it. Here two `callr`
+processes stand in for two hosts; each downloads results into its own mirror.
+
+
+``` r
+server <- tarshare_serve("served")
+served <- tarshare_connect(url = server$url, mirror = "mirror")
+
+host <- function(url, mirror) {
+  store <- tarshare::tarshare_connect(url = url, mirror = mirror)
+  fit <- function(n) {
+    write("run", "fits.txt", append = TRUE)
+    sum(seq_len(n))
+  }
+  tarshare::tarshare_run(fit(100), store)
+}
+callr::r(host, list(server$url, "mirror_1"))
+#> [1] 5050
+callr::r(host, list(server$url, "mirror_2"))
+#> [1] 5050
+readLines("fits.txt")
+#> [1] "run"
+```
+
+Across a network, serve on `tls+tcp://` with a certificate; see [Operating a
+store](https://rgenomicsetl.github.io/tarshare/articles/operations.html).
+
+## Durable steps
+
+`tarshare_step()` records the value of one stage of a command. Below, a child
+process runs `analysis()` and dies after its first step. This process then
+asks for the same key: it takes over the lease at once, reads the recorded
+`load` step and runs only `fit`.
+
+
+``` r
+analysis <- function() {
+  data <- tarshare::tarshare_step("load", {
+    write("load", "steps.txt", append = TRUE)
+    c(2, 4, 9)
+  })
+  if (nzchar(Sys.getenv("CRASH_AFTER_LOAD"))) tools::pskill(Sys.getpid())
+  tarshare::tarshare_step("fit", {
+    write("fit", "steps.txt", append = TRUE)
+    mean(data)
+  })
+}
+
+child <- callr::r_bg(function(url, analysis) {
+  Sys.setenv(CRASH_AFTER_LOAD = "yes")
+  store <- tarshare::tarshare_connect(url = url, mirror = "mirror_child")
+  tarshare::tarshare_run(analysis(), store)
+}, list(server$url, analysis))
+child$wait()
+child$is_alive()
+#> [1] FALSE
+readLines("steps.txt")
+#> [1] "load"
+
+tarshare_run(analysis(), served)
+#> [1] 5
+readLines("steps.txt")
+#> [1] "load" "fit"
+```
+
+The lease on a key belongs to the client connection, so a crash releases it
+without a timeout. An effect inside a step that dies before its value is
+recorded runs again: effects are at least once, values exactly once.
+
+## A task queue
+
+`tarshare_spawn()` queues a call of a named handler; `tarshare_worker()` runs
+calls under the same leases and steps; `tarshare_await()` waits for the result.
+
+
+``` r
+call <- tarshare_spawn(served, "square", 12)
+
+worker <- callr::r_bg(function(url) {
+  store <- tarshare::tarshare_connect(url = url, mirror = "mirror_worker")
+  tarshare::tarshare_worker(store, list(square = function(x) x^2), calls = 1)
+}, list(server$url))
+
+tarshare_await(served, call, timeout = 60)
+#> [1] 144
+tarshare_calls(served)[c("name", "state", "attempts")]
+#>     name     state attempts
+#> 1 square completed        1
+```
+
+
 
 ## What the key covers
 
@@ -121,8 +217,8 @@ into the command:
 
 ``` r
 options(analysis.scale = 2)
-scale <- shared_context(options = "analysis.scale")
-shared_run(10 * scale$options$analysis.scale, cache, context = scale)
+scale <- tarshare_context(options = "analysis.scale")
+tarshare_run(10 * scale$options$analysis.scale, store, context = scale)
 #> [1] 20
 ```
 
@@ -130,72 +226,40 @@ shared_run(10 * scale$options$analysis.scale, cache, context = scale)
 same](https://rgenomicsetl.github.io/tarshare/articles/identity.html) covers
 file inputs, branch context and seeds.
 
-## Hosts without a shared mount
-
-`shared_serve()` runs a store on the host that owns the cache directory, and
-`shared_cache()` given its URL connects to it over
-[nanonext](https://github.com/r-lib/nanonext). Below, the store runs in a
-background R process, and two more processes stand in for two hosts, each with
-its own local mirror and no access to the cache directory. Across a network,
-use a `tls+tcp://` URL with `tls = nanonext::tls_config(...)`.
-
-
-``` r
-store_url <- sprintf("tcp://127.0.0.1:%d", sample(20000:60000, 1L))
-Sys.setenv(TARSHARE_TOKEN = "readme-token")
-store <- callr::r_bg(
-  function(url) tarshare::shared_serve("store_cache", url),
-  args = list(store_url)
-)
-```
-
-
-
-
-``` r
-host <- function(url, mirror) {
-  cache <- tarshare::shared_cache(url, mirror = mirror)
-  fit <- function(n) {
-    write("run", "fits.txt", append = TRUE)
-    sum(seq_len(n))
-  }
-  tarshare::shared_run(fit(100), cache)
-}
-callr::r(host, list(store_url, "mirror_1"))
-#> [1] 5050
-callr::r(host, list(store_url, "mirror_2"))
-#> [1] 5050
-readLines("fits.txt")
-#> [1] "run"
-```
-
-
-
-The store resolves each key, accepts the first result published for it, and
-binds the computing client's lease to its connection, so a client that
-crashes releases its key at once. `design/spec/TarshareStore.tla` models the
-protocol.
-
 ## Limits
 
-- **File results carry host paths.** Keys do not depend on where the cache is
-  mounted, but a `format = "file"` result is handed to `targets` as a path, so
-  workers of one pipeline must see the cache at the same path.
-- **The directory mode needs a qualified filesystem**: advisory locks and
-  atomic rename. NFS and SMB must be qualified per deployment; [Operating a
-  shared cache](https://rgenomicsetl.github.io/tarshare/articles/operations.html)
-  describes the harness. A store needs neither.
-- **Collection is explicit and offline.** Results are pinned per owner and
-  removed by `shared_release()` and `shared_gc()` while no pipeline runs.
-- **Writers are trusted.** Reading a cached R object deserializes it, and a
-  store checks a token, not who computed a result.
-- **Execution is not durable yet.** A computation that dies mid-run leaves
-  nothing behind, and the next run starts it again.
+- **A store given by `path` belongs to one process at a time.** DuckDB locks
+  the database file; to share it, serve it.
+- **File results are paths in the mirror.** A `format = "file"` result is
+  handed to `targets` as a path under the client's mirror, so workers of one
+  pipeline must see that mirror at the same path.
+- **A hung holder keeps its lease.** Leases end when the connection closes,
+  not after a timeout. Kill the process, or cancel a task call with
+  `tarshare_cancel()`.
+- **Effects run at least once.** Step values are recorded once; an effect
+  whose process dies before the record runs again.
+- **Writers are trusted.** Reading a result deserializes an R object, and the
+  server does not authenticate clients. TLS authenticates the server to its
+  clients; restrict who can reach the port.
+- **Transfers go through SQL.** Objects move in 512 KiB chunks encoded as
+  base64 inside the RPC payload, slower than a file copy for large results.
 
-The server in [`design/durable-merge.md`](design/durable-merge.md) addresses
-the last three: it owns the pins, so a timer collects online; it knows each
-client's verified identity, so results can record who computed them; and it
-keeps calls and checkpoints, so a computation resumes.
+## How it works
+
+Three rules hold the system together. A published key has one result,
+accepted first and never replaced. A lease, a step record or a publication
+needs the lease, which only the connection holding it has. An object is
+deleted only when no result, step, queued call or open upload refers to it.
+
+The verbs (`claim`, `step_begin`, `step_record`, `publish`, `put`, `get`,
+`spawn`, `take`, `cancel`, `collect` and a few more) are SQL methods in the
+server's DuckDB database, each one transaction. Results, pins, steps and
+calls persist in that database; leases and uploads live only as long as their
+connection. Content objects live in the database or in a DuckLake on a
+directory or an `s3://` bucket. The protocol is modelled in
+[`design/spec/TarshareStore.tla`](design/spec/TarshareStore.tla) and checked
+with TLC; [`design/durable-merge.md`](design/durable-merge.md) maps it to the
+code.
 
 ## Guides
 
@@ -203,16 +267,18 @@ keeps calls and checkpoints, so a computation resumes.
 [What makes two computations the
 same](https://rgenomicsetl.github.io/tarshare/articles/identity.html),
 [File outputs and
-inputs](https://rgenomicsetl.github.io/tarshare/articles/files.html) and
-[Operating a shared
-cache](https://rgenomicsetl.github.io/tarshare/articles/operations.html).
+inputs](https://rgenomicsetl.github.io/tarshare/articles/files.html),
+[Durable steps and tasks](https://rgenomicsetl.github.io/tarshare/articles/durable.html),
+[Use cases](https://rgenomicsetl.github.io/tarshare/articles/use-cases.html) and
+[Operating a
+store](https://rgenomicsetl.github.io/tarshare/articles/operations.html).
 
 ## Lineage
 
-The cache follows the idea of Nextflow's global cache: a key built from the
-task, looked up before it runs. The durable-execution design comes from
-[Absurd](https://github.com/earendil-works/absurd) and
-[Resonate](https://www.resonatehq.io/) by way of CanardAbsurd, which it
+The result store follows the idea of Nextflow's global cache: a key built
+from the task, looked up before it runs. Durable steps and task calls come
+from [Absurd](https://github.com/earendil-works/absurd) and
+[Resonate](https://www.resonatehq.io/) by way of CanardAbsurd, which tarshare
 replaces.
 
 ## Development

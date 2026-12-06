@@ -1,3 +1,5 @@
+source("helper-tarshare.R")
+
 # One block per property of design/spec/TarshareStore.tla. Child R processes
 # are clients of a store served by this process; each has its own mirror, as
 # on another host.

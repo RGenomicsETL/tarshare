@@ -1,3 +1,5 @@
+source("helper-tarshare.R")
+
 # Each block runs against a path store and a served store.
 
 # NULL and structured R values keep types and attributes
