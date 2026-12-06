@@ -60,8 +60,8 @@ ducknng provides the kernel:
 |---|---|---|
 | K1 | Fixed verb: one registered method runs one SQL statement; arbitrary SQL is not registered | Exists: `ducknng_register_sql_method`, `ducknng_unregister_family` |
 | K2 | Caller context in SQL, with the delivering pipe | `ducknng_request_subject()` returns `pipe_id` |
-| K3 | Pipe-close hook: registered SQL runs when a pipe closes | To build |
-| K4 | Service timer: registered SQL runs every N ms on any service | To build; today only `ducknng_register_http_worker` |
+| K3 | Pipe-close hook: registered SQL runs when an admitted pipe closes, with `ducknng_request_subject()` describing that pipe | In progress: `ducknng_register_pipe_close_hook()` |
+| K4 | Timer hook: registered SQL runs every N ms on any service, with run and failure counts | In progress: `ducknng_register_timer_hook()` replaces `ducknng_register_http_worker()` |
 | K5 | Blob verbs through DuckDB's file system: create-only put hashed while written, ranged get, size | To build; `DUCKDB_FILE_FLAG_CREATE_NEW` exists, list, stat and delete do not |
 | K6 | Change notification: a verb that changes a call publishes on a PUB socket; NNG clients subscribe directly, HTTP clients through `ducknng_add_event_route` as Server-Sent Events | Subscription side exists; publishing from a SQL method is to check |
 
@@ -87,7 +87,9 @@ Presigned direct-to-bucket transfer is later work.
 
 ## Names
 
-Every exported function carries the `tarshare_` prefix.
+Every exported function carries the `tarshare_` prefix, except the target
+factories `tar_shared()` and `tar_shared_raw()`, which keep the `tar_` prefix
+that target factories share across the targets ecosystem.
 
 | Now | Becomes |
 |---|---|
@@ -106,7 +108,7 @@ Every exported function carries the `tarshare_` prefix.
 | `ca_work()`, `ca_run()`, `ca_claim()`, `ca_complete()`, `ca_fail()` | `tarshare_worker()` for external executors; the rest are internal |
 | `ca_coordinator_start()`, `_stop()`, `_status()` | Removed: K4 runs maintenance |
 | `ca_values`, `ca_conditions` topics; `canard_*` condition classes | `tarshare_values`, `tarshare_conditions`; `tarshare_*` classes |
-| `tar_shared()`, `tar_shared_raw()` | Open: see below |
+| `tar_shared()`, `tar_shared_raw()` | Unchanged |
 
 ## Phases
 
