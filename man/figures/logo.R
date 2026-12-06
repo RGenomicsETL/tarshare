@@ -1,11 +1,11 @@
 # Generate man/figures/logo.svg and logo.png, the tarshare hex sticker.
 # Run from the package root: Rscript man/figures/logo.R
 #
-# Read downward, in the halftone strokes of the DuckHTS sticker. Two pipelines,
-# each a chain of targets, name the same computation differently. Both edges
-# reach one duck, the computation key. Under it the result rests in a stack of
-# strata that outlive the pipelines, one object drawn in red: computed once,
-# kept, read by both.
+# Read downward, in the halftone strokes of the DuckHTS sticker. Two targets
+# pipelines, each a chain of archery targets with its own store label, name the
+# same computation differently. Both chains reach one duck, the computation
+# key. Under it the result rests in a stack of strata that outlive the
+# pipelines, one object drawn in red: computed once, kept, read by both.
 
 set.seed(11)
 
@@ -21,11 +21,19 @@ capsule <- function(x0, x1, y, h) {
           x0 - h / 2, y - h / 2, x1 - x0 + h, h, h / 2)
 }
 
-# A target: a ring of beads around a solid core.
+# A target: an archery target, two rings around a solid centre.
 target <- function(cx, cy, r) {
-  angles <- seq(0, 2 * pi, length.out = 19L)[-19L]
-  c(bead(cx, cy, r * 0.45),
-    bead(cx + r * cos(angles), cy + r * sin(angles), 1.3))
+  ring <- function(radius, width) {
+    sprintf('<circle cx="%.1f" cy="%.1f" r="%.1f" fill="none" stroke="%s" stroke-width="%.1f"/>',
+            cx, cy, radius, ink, width)
+  }
+  centre <- sprintf('<circle cx="%.1f" cy="%.1f" r="%.1f" fill="%s"/>', cx, cy, r * 0.28, ink)
+  c(ring(r, 2.6), ring(r * 0.62, 2.6), centre)
+}
+
+store_label <- function(x, y, label) {
+  sprintf('<text x="%.1f" y="%.1f" text-anchor="middle" font-family="%s" font-size="17" font-weight="700" fill="%s">%s</text>',
+          x, y, mono, dark, label)
 }
 
 # An edge between targets: a dashed stroke.
@@ -34,14 +42,15 @@ edge <- function(x0, y0, x1, y1, width = 2.5) {
           x0, y0, x1, y1, ink, width)
 }
 
-pipeline_a <- list(x = c(118, 148, 178), y = c(118, 160, 202))
-pipeline_b <- list(x = c(402, 372, 342), y = c(118, 160, 202))
+pipeline_a <- list(x = c(140, 166, 192), y = c(130, 166, 202))
+pipeline_b <- list(x = c(380, 354, 328), y = c(130, 166, 202))
 key <- c(x = 260, y = 268)
 
 nodes <- c(
-  unlist(Map(target, pipeline_a$x, pipeline_a$y, 13)),
-  unlist(Map(target, pipeline_b$x, pipeline_b$y, 13))
+  unlist(Map(target, pipeline_a$x, pipeline_a$y, 14)),
+  unlist(Map(target, pipeline_b$x, pipeline_b$y, 14))
 )
+labels <- c(store_label(160, 104, "_targets"), store_label(360, 104, "_targets"))
 edges <- c(
   edge(pipeline_a$x[-3L], pipeline_a$y[-3L] + 13, pipeline_a$x[-1L], pipeline_a$y[-1L] - 13),
   edge(pipeline_b$x[-3L], pipeline_b$y[-3L] + 13, pipeline_b$x[-1L], pipeline_b$y[-1L] - 13),
@@ -87,9 +96,11 @@ svg <- c(
   '  </defs>',
   sprintf('  <polygon points="%s" fill="url(#bg)"/>', hexagon),
   paste0("  ", edges),
+  paste0("  ", nodes),
   sprintf('  <g fill="%s">', ink),
-  paste0("    ", c(nodes, strata)),
+  paste0("    ", strata),
   '  </g>',
+  paste0("  ", labels),
   paste0("  ", c(object, duck(key[["x"]], key[["y"]], 42, "key", 22))),
   sprintf('  <text x="260" y="512" text-anchor="middle" fill="%s" font-family="%s" font-size="50" font-weight="700">tarshare</text>', dark, mono),
   sprintf('  <polygon points="%s" fill="none" stroke="%s" stroke-width="12" stroke-linejoin="round"/>', hexagon, dark),

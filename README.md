@@ -33,68 +33,57 @@ install.packages("tarshare", repos = c("https://rgenomicsetl.r-universe.dev", "h
 ## A shared target
 
 Point pipelines at one cache and declare the expensive step with `tar_shared()`
-in place of `tar_target()`. The example shipped with the package writes two
-projects against one temporary cache and runs both. They keep separate stores
-and name the target differently; `summarise_values()` writes a line to a
-counter each time it really runs.
+in place of `tar_target()`. Here are two projects, run in a temporary
+directory. They keep separate stores and name the target differently.
+`summarise_values()` appends a line to `runs.txt` each time it really runs; the
+key does not see that file, so it does not change the key.
 
 
 ``` r
 library(targets)
-library(tarshare)
-source(system.file("examples/independent-stores.R", package = "tarshare"), local = TRUE)
+
+tar_script({
+  library(tarshare)
+  cache <- shared_cache("cache")
+  summarise_values <- function(x) {
+    write("run", "runs.txt", append = TRUE)
+    c(mean = mean(x), spread = stats::sd(x))
+  }
+  list(
+    tar_target(values, c(3, 5, 8, 13)),
+    tar_shared(summary, summarise_values(values), cache)
+  )
+}, script = "project_a.R", ask = FALSE)
+
+tar_script({
+  library(tarshare)
+  cache <- shared_cache("cache")
+  summarise_values <- function(x) {
+    write("run", "runs.txt", append = TRUE)
+    c(mean = mean(x), spread = stats::sd(x))
+  }
+  list(
+    tar_target(values, c(3, 5, 8, 13)),
+    tar_shared(renamed_summary, summarise_values(values), cache)
+  )
+}, script = "project_b.R", ask = FALSE)
+
+tar_make(script = "project_a.R", store = "store_a", reporter = "silent", callr_function = NULL)
+tar_make(script = "project_b.R", store = "store_b", reporter = "silent", callr_function = NULL)
 ```
 
-The first project's `_targets.R`, with its temporary directory shown as
-`<root>`; the second differs only in the target name, `renamed_summary`:
+Both stores hold the result, and it was computed once:
 
-
-``` r
-cat(gsub(example_root, "<root>", readLines(script_a), fixed = TRUE), sep = "\n")
-```
-
-```
-{
-    library(targets)
-    library(tarshare)
-    cache <- shared_cache("<root>/cache")
-    counter <- "<root>/computations.txt"
-    summarise_values <- function(x) {
-        cat("computed\n", file = counter, append = TRUE)
-        c(mean = mean(x), spread = stats::sd(x))
-    }
-    list(tar_target(values, c(3, 5, 8, 13)), tar_shared(summary, 
-        summarise_values(values), cache))
-}
-```
-
-Both stores hold the result, and the counter shows one computation:
-
-
-``` r
-tar_read(summary, store = store_a)
-```
-
-```
-##     mean   spread 
-## 7.250000 4.349329
-```
 
 ``` r
-tar_read(renamed_summary, store = store_b)
-```
-
-```
-##     mean   spread 
-## 7.250000 4.349329
-```
-
-``` r
-readLines(counter_path)
-```
-
-```
-## [1] "computed"
+tar_read(summary, store = "store_a")
+#>     mean   spread 
+#> 7.250000 4.349329
+tar_read(renamed_summary, store = "store_b")
+#>     mean   spread 
+#> 7.250000 4.349329
+readLines("runs.txt")
+#> [1] "run"
 ```
 
 `targets` still schedules the target, tracks its dependencies and invalidates
@@ -106,28 +95,18 @@ it as usual. Only the command is skipped on a hit.
 
 
 ``` r
-cache <- shared_cache(tempfile("tarshare-readme-"))
+library(tarshare)
+cache <- shared_cache("cache")
 slow_square <- function(x) {
-  cat("computing\n")
+  write("run", "squares.txt", append = TRUE)
   x^2
 }
 shared_run(slow_square(1:4), cache)
-```
-
-```
-## computing
-```
-
-```
-## [1]  1  4  9 16
-```
-
-``` r
+#> [1]  1  4  9 16
 shared_run(slow_square(1:4), cache)
-```
-
-```
-## [1]  1  4  9 16
+#> [1]  1  4  9 16
+readLines("squares.txt")
+#> [1] "run"
 ```
 
 ## What the key covers
@@ -144,10 +123,7 @@ into the command:
 options(analysis.scale = 2)
 scale <- shared_context(options = "analysis.scale")
 shared_run(10 * scale$options$analysis.scale, cache, context = scale)
-```
-
-```
-## [1] 20
+#> [1] 20
 ```
 
 [What makes two computations the
@@ -165,47 +141,32 @@ use a `tls+tcp://` URL with `tls = nanonext::tls_config(...)`.
 
 
 ``` r
-store_root <- tempfile("tarshare-store-")
 store_url <- sprintf("tcp://127.0.0.1:%d", sample(20000:60000, 1L))
 Sys.setenv(TARSHARE_TOKEN = "readme-token")
 store <- callr::r_bg(
-  function(path, url) tarshare::shared_serve(path, url),
-  args = list(file.path(store_root, "cache"), store_url)
-)
-repeat {
-  probe <- tryCatch(nanonext::socket("req", dial = store_url, autostart = NA),
-                    error = function(e) NULL)
-  if (!is.null(probe)) break
-  Sys.sleep(0.1)
-}
-close(probe)
-
-host <- function(url, mirror, counter) {
-  cache <- tarshare::shared_cache(url, mirror = mirror)
-  fit <- function(n) {
-    cat("computed\n", file = counter, append = TRUE)
-    sum(seq_len(n))
-  }
-  suppressMessages(tarshare::shared_run(fit(100), cache))
-}
-store_counter <- file.path(store_root, "computations.txt")
-c(
-  host_1 = callr::r(host, list(store_url, tempfile("mirror-1-"), store_counter)),
-  host_2 = callr::r(host, list(store_url, tempfile("mirror-2-"), store_counter))
+  function(url) tarshare::shared_serve("store_cache", url),
+  args = list(store_url)
 )
 ```
 
-```
-## host_1 host_2 
-##   5050   5050
-```
+
+
 
 ``` r
-readLines(store_counter)
-```
-
-```
-## [1] "computed"
+host <- function(url, mirror) {
+  cache <- tarshare::shared_cache(url, mirror = mirror)
+  fit <- function(n) {
+    write("run", "fits.txt", append = TRUE)
+    sum(seq_len(n))
+  }
+  tarshare::shared_run(fit(100), cache)
+}
+callr::r(host, list(store_url, "mirror_1"))
+#> [1] 5050
+callr::r(host, list(store_url, "mirror_2"))
+#> [1] 5050
+readLines("fits.txt")
+#> [1] "run"
 ```
 
 
@@ -217,17 +178,24 @@ protocol.
 
 ## Limits
 
-- A directory cache needs every consumer to mount it at the same path, with
-  advisory locks and atomic rename. NFS and SMB must be qualified per
-  deployment; [Operating a shared
-  cache](https://rgenomicsetl.github.io/tarshare/articles/operations.html)
-  describes the harness. Hosts that cannot qualify use a store.
-- Nothing is removed implicitly. Results are pinned per owner and removed by
-  an explicit, offline `shared_release()` and `shared_gc()`.
-- Reading a cached R object deserializes it. Share a cache only with trusted
-  writers.
-- A computation that dies mid-run leaves nothing behind, and the next run
-  starts it again. Resuming it is the durable-execution half.
+- **File results carry host paths.** Keys do not depend on where the cache is
+  mounted, but a `format = "file"` result is handed to `targets` as a path, so
+  workers of one pipeline must see the cache at the same path.
+- **The directory mode needs a qualified filesystem**: advisory locks and
+  atomic rename. NFS and SMB must be qualified per deployment; [Operating a
+  shared cache](https://rgenomicsetl.github.io/tarshare/articles/operations.html)
+  describes the harness. A store needs neither.
+- **Collection is explicit and offline.** Results are pinned per owner and
+  removed by `shared_release()` and `shared_gc()` while no pipeline runs.
+- **Writers are trusted.** Reading a cached R object deserializes it, and a
+  store checks a token, not who computed a result.
+- **Execution is not durable yet.** A computation that dies mid-run leaves
+  nothing behind, and the next run starts it again.
+
+The server in [`design/durable-merge.md`](design/durable-merge.md) addresses
+the last three: it owns the pins, so a timer collects online; it knows each
+client's verified identity, so results can record who computed them; and it
+keeps calls and checkpoints, so a computation resumes.
 
 ## Guides
 
