@@ -1,0 +1,161 @@
+---
+title: "Durable steps and tasks"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Durable steps and tasks}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+root <- tempfile("tarshare-durable-")
+dir.create(root)
+knitr::opts_knit$set(root.dir = root)
+```
+
+A result in tarshare outlives the process that computed it. This guide is
+about the computation itself: a command that records its progress so that a
+crash costs only the stage that was running, and a queue of task calls that
+worker processes run with a bounded number of attempts.
+
+```{r}
+library(tarshare)
+server <- tarshare_serve("store")
+store <- tarshare_connect(url = server$url, mirror = "mirror")
+```
+
+## Leases
+
+Before a process runs a command for a key, it takes the lease on that key.
+Other processes asking for the key wait. The lease belongs to the client's
+connection to the server, not to a timer: a process busy for hours keeps it
+without heartbeats, and a process that dies loses it as soon as the server
+sees its connection close. The next waiter takes the key at once.
+
+## Steps
+
+`tarshare_step(name, expr)` evaluates `expr` once per key and records its
+value in the store. A later holder of the same key reads the recorded value
+and does not evaluate `expr`. Steps are deleted when the result is published.
+
+The command below has two stages. The first child process is killed during
+the second stage; the second child takes over and runs only that stage.
+`stages.txt` records every evaluation:
+
+```{r}
+pipeline <- function() {
+  reads <- tarshare::tarshare_step("align", {
+    write("align", "stages.txt", append = TRUE)
+    c(chr1 = 120, chr2 = 80)
+  })
+  tarshare::tarshare_step("count", {
+    write("count", "stages.txt", append = TRUE)
+    if (nzchar(Sys.getenv("CRASH_IN_COUNT"))) tools::pskill(Sys.getpid())
+    sum(reads)
+  })
+}
+
+run_pipeline <- function(url, mirror, crash, pipeline) {
+  Sys.setenv(CRASH_IN_COUNT = crash)
+  store <- tarshare::tarshare_connect(url = url, mirror = mirror)
+  tarshare::tarshare_run(pipeline(), store)
+}
+
+first <- callr::r_bg(run_pipeline, list(server$url, "mirror-1", "yes", pipeline))
+first$wait()
+readLines("stages.txt")
+
+callr::r(run_pipeline, list(server$url, "mirror-2", "", pipeline))
+readLines("stages.txt")
+```
+
+`count` ran twice: its first run died before its value was recorded. `align`
+ran once.
+
+## At least once, exactly once
+
+A step's value is recorded once and every holder after that sees the same
+value: if two holders race to record, the first record wins and the second
+holder returns the first value. A step's effects are another matter. An
+effect inside a step whose process dies before the record runs again on the
+next holder, as `count` did above. Make effects idempotent, or key them by
+something the effect itself checks, such as an output path that is written
+by rename.
+
+A step needs the lease. A holder that lost its lease, for example because
+its call was cancelled, gets a `tarshare_lease_lost` error from its next
+step and cannot publish.
+
+## Task calls
+
+`tarshare_spawn()` queues a call of a named handler with an R value as input
+and returns the call key. A call is keyed by its handler and input, or by
+`id`; spawning the same key again returns the existing call.
+
+```{r}
+calls <- vapply(1:3, function(i) tarshare_spawn(store, "square", i), character(1))
+tarshare_calls(store)[c("name", "state", "attempts")]
+```
+
+`tarshare_worker()` takes queued calls whose handler names it knows and runs
+each under a lease, with `tarshare_step()` available to the handler. Here two
+workers run in other processes:
+
+```{r}
+worker <- function(url, mirror) {
+  store <- tarshare::tarshare_connect(url = url, mirror = mirror)
+  tarshare::tarshare_worker(store, list(square = function(x) x^2), idle = 1)
+}
+workers <- lapply(c("worker-1", "worker-2"), function(mirror) {
+  callr::r_bg(worker, list(server$url, mirror))
+})
+vapply(calls, function(key) tarshare_await(store, key, timeout = 60), numeric(1),
+       USE.NAMES = FALSE)
+invisible(lapply(workers, function(process) process$wait()))
+sum(vapply(workers, function(process) process$get_result(), integer(1)))
+```
+
+## Attempts
+
+A call starts at most `max_attempts` times. An error in the handler, or the
+death of its worker, ends an attempt; the call returns to the queue until
+the budget is spent and is then `failed`. Recorded steps carry over between
+attempts.
+
+```{r}
+flaky <- tarshare_spawn(store, "flaky", "input", max_attempts = 2)
+tarshare_worker(store, list(flaky = function(x) {
+  tarshare_step("prepare", write("prepare", "flaky.txt", append = TRUE))
+  write("attempt", "flaky.txt", append = TRUE)
+  if (length(readLines("flaky.txt")) < 3) stop("transient failure")
+  toupper(x)
+}), idle = 0)
+tarshare_await(store, flaky)
+readLines("flaky.txt")
+
+doomed <- tarshare_spawn(store, "doomed", NULL, max_attempts = 2)
+tarshare_worker(store, list(doomed = function(x) stop("always fails")), idle = 0)
+tryCatch(tarshare_await(store, doomed), tarshare_task_failed = conditionMessage)
+```
+
+`tarshare_await()` signals `tarshare_task_failed` for a failed or cancelled
+call and `tarshare_timeout` when its timeout passes.
+
+## Cancellation
+
+`tarshare_cancel()` marks a queued or running call `cancelled`, removes its
+lease and its recorded steps. A worker running the call loses the lease: its
+next step or its publication fails, and the result is discarded.
+
+```{r}
+slow <- tarshare_spawn(store, "slow", "x")
+tarshare_cancel(store, slow)
+tarshare_worker(store, list(slow = function(x) x), idle = 0)
+tarshare_calls(store)$state[tarshare_calls(store)$key == slow]
+```
+
+```{r, include = FALSE}
+tarshare_disconnect(store)
+tarshare_stop(server)
+```

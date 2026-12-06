@@ -129,9 +129,9 @@ tarshare_await <- function(store, key, timeout = Inf) {
     }
     if (state$state %in% c("failed", "cancelled", "unknown")) {
       tarshare_abort("tarshare_task_failed",
-                     paste0("Call ", substr(key, 1L, 12L), " is ", state$state,
+                     paste0("The call ended ", state$state,
                             if (!is.null(state$error)) paste0(": ", state$error)),
-                     state = state$state, error = state$error)
+                     key = key, state = state$state, error = state$error)
     }
     if (as.numeric(Sys.time() - start, units = "secs") >= timeout) {
       tarshare_abort("tarshare_timeout", "Timed out waiting for the call.")
