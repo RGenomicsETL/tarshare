@@ -5,7 +5,8 @@
 if (!requireNamespace("callr", quietly = TRUE)) exit_file("callr is not installed")
 
 # A child that runs one keyed command. The command appends to `log` when its
-# step runs, then sleeps for TARSHARE_TEST_SLEEP seconds, then returns.
+# step runs, marks the step recorded, sleeps for TARSHARE_TEST_SLEEP seconds
+# and returns.
 run_child <- function(fixture, name, log, sleep = 0) {
   child_process(fixture, function(url, mirror, log, sleep) {
     Sys.setenv(TARSHARE_TEST_SLEEP = sleep)
@@ -15,6 +16,7 @@ run_child <- function(fixture, name, log, sleep = 0) {
         cat("effect\n", file = log, append = TRUE)
         Sys.getpid()
       })
+      file.create(paste0(log, ".recorded"))
       Sys.sleep(as.numeric(Sys.getenv("TARSHARE_TEST_SLEEP")))
       value
     }, store, owner = "test"))
@@ -29,6 +31,7 @@ run_here <- function(store, log) {
       cat("effect\n", file = log, append = TRUE)
       Sys.getpid()
     })
+    file.create(paste0(log, ".recorded"))
     Sys.sleep(as.numeric(Sys.getenv("TARSHARE_TEST_SLEEP")))
     value
   }, store, owner = "test"))
@@ -56,8 +59,7 @@ run_here <- function(store, log) {
   on.exit(store_cleanup(fixture))
   log <- file.path(fixture$root, "effects")
   holder <- run_child(fixture, "holder", log, sleep = 60)
-  wait_for(function() count_lines(log) == 1L)
-  Sys.sleep(0.5)
+  wait_for(function() file.exists(paste0(log, ".recorded")))
   expect_true(holder$is_alive())
   holder$kill()
   start <- Sys.time()
