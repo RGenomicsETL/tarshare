@@ -71,12 +71,36 @@ killed `ipc` worker not being replaced. They are not part of the core.
 
 ## Storage
 
-Objects are rows: `objects(hash, seq, bytes)` in the same database as the
-calls. Commit, publish and collection are then statements in one transaction
-domain, which is what the specification assumes, and an in-memory database
-works unchanged. Large bundles on a filesystem or a bucket, written through
-DuckDB's file system from ducknng, are later work; `DUCKDB_FILE_FLAG_CREATE_NEW`
-exists in the C API, while list, stat and delete do not.
+The server holds two databases with different jobs:
+
+- **The index** is a DuckDB file on the server's local disk: keys, step
+  records, pins, queues. It is small, needs primary keys for put-if-absent,
+  and changes on every verb. Leases live in memory, so a restart clears them.
+- **The objects** are a table `objects(hash, seq, bytes)` whose location is
+  the operator's choice: the same DuckDB file, or a
+  [DuckLake](https://ducklake.select/) whose Parquet files sit on a local
+  path or in a bucket. The verbs `have`, `put` and `get` are the same SQL in
+  both.
+
+A DuckDB transaction writes to one database, so an object and the key that
+names it cannot commit together when they are in different databases. The
+server orders the writes instead, which is the order the specification already
+uses: an object is committed before a key may name it, and a key is removed
+before its object is. A crash between the two leaves an unnamed object, which
+the next collection removes. The service that writes is serial.
+
+Probe, DuckDB 1.5.6 with the `ducklake` and `httpfs` extensions against a
+local MinIO: a 1 GiB object in 8 MiB chunks was written to `s3://` in 5.4 s and
+read back in 2.0 s (3.4 s and 0.3 s on local disk; 4.2 s for a plain DuckDB
+table). Delete, `ducklake_expire_snapshots()` and
+`ducklake_cleanup_old_files()` removed the Parquet file. DuckLake rejects
+`PRIMARY KEY`, refuses a transaction that also writes another database,
+including its own catalog file, and cannot keep its catalog file in a bucket.
+Small inserts stay inline in the catalog unless
+`data_inlining_row_limit` is 0 for the table.
+
+A server whose index must also survive the loss of its disk needs the DuckLake
+catalog and the index in PostgreSQL; that is later work.
 
 ## Specification
 
@@ -161,12 +185,14 @@ that target factories share across the targets ecosystem.
 | 3 | Steps, spawn, await, workers, sleep; CanardAbsurd's tests ported | Its tinytest and s7contract laws pass inside tarshare |
 | 4 | Join with `targets` | Kill `tar_make()` mid-target; the next `tar_make()`, from any project, resumes at the recorded step |
 | 5 | Archive CanardAbsurd: final README pointing here, remove it from the r-universe catalog, archive the repository; delete ducknng's `examples/durable_workflows` | |
-| Later | Objects on a filesystem or bucket, change notification, presigned transfer, planner support in ducknng | Not blocking |
+| Later | Index in PostgreSQL, change notification, presigned transfer, planner support in ducknng | Not blocking |
 
 ## Risks
 
-- **Object size.** Objects as rows suit results up to a few gigabytes. Larger
-  bundles wait for the filesystem store.
+- **Object size.** A 1 GiB object is measured; tens of gigabytes are not.
+- **Many small objects.** Each `put` into a DuckLake writes a Parquet file and
+  a snapshot. The server must compact and expire on its timer, and the cost
+  for thousands of small results is not measured.
 - **Two schedulers.** `targets` waits on a call and the worker owns retries, so
   the two never retry the same work.
 - **A hung worker keeps its lease** while its connection lives. A call timeout
