@@ -1,0 +1,207 @@
+---
+title: "Use cases"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Use cases}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+root <- tempfile("tarshare-use-cases-")
+dir.create(root)
+knitr::opts_knit$set(root.dir = root)
+```
+
+Four small, complete applications. Each one runs here at toy scale; the
+shape is the same at full scale.
+
+```{r}
+library(targets)
+library(tarshare)
+server <- tarshare_serve("store")
+Sys.setenv(TARSHARE_URL = server$url)
+```
+
+## Two genomics projects share an alignment
+
+Two groups study the same samples. Each has its own pipeline and names its
+targets its own way, but both align the same reads against the same
+reference, the expensive step. `align()` stands in for an aligner: it writes
+an alignment file and a sidecar index, and appends to `aligner.log` each time
+it runs. Inputs are identified by content with `tarshare_file()`, so the
+groups can keep their copies of the reads in different places.
+
+```{r}
+writeLines(c("@r1", "ACGT", "+", "IIII", "@r2", "TTGA", "+", "IIII"), "reads.fastq")
+writeLines(c(">chr1", "ACGTTTGA"), "reference.fa")
+dir.create("group-b")
+invisible(file.copy("reads.fastq", "group-b/sample-1.fastq"))
+
+tar_script({
+  library(targets)
+  library(tarshare)
+  store <- tarshare_connect(url = Sys.getenv("TARSHARE_URL"), mirror = "mirror-a")
+  align <- function(reads, reference) {
+    write("align", "aligner.log", append = TRUE)
+    lines <- readLines(reads)
+    bam <- tarshare_path("sample.bam")
+    writeLines(lines[seq(2, length(lines), by = 4)], bam)
+    writeLines("index", paste0(bam, ".bai"))
+    bam
+  }
+  list(
+    tar_target(reads, tarshare_file("reads.fastq")),
+    tar_target(reference, tarshare_file("reference.fa")),
+    tar_shared(alignment, align(reads, reference), store, format = "file"),
+    tar_target(depth, length(readLines(alignment)))
+  )
+}, script = "group_a.R", ask = FALSE)
+
+tar_script({
+  library(targets)
+  library(tarshare)
+  store <- tarshare_connect(url = Sys.getenv("TARSHARE_URL"), mirror = "mirror-b")
+  align <- function(reads, reference) {
+    write("align", "aligner.log", append = TRUE)
+    lines <- readLines(reads)
+    bam <- tarshare_path("sample.bam")
+    writeLines(lines[seq(2, length(lines), by = 4)], bam)
+    writeLines("index", paste0(bam, ".bai"))
+    bam
+  }
+  list(
+    tar_target(reads, tarshare_file("group-b/sample-1.fastq")),
+    tar_target(reference, tarshare_file("reference.fa")),
+    tar_shared(bam_sample_1, align(reads, reference), store, format = "file"),
+    tar_target(read_count, length(readLines(bam_sample_1)))
+  )
+}, script = "group_b.R", ask = FALSE)
+
+tar_make(script = "group_a.R", store = "store-a", reporter = "silent", callr_function = NULL)
+tar_make(script = "group_b.R", store = "store-b", reporter = "silent", callr_function = NULL)
+readLines("aligner.log")
+tar_read(depth, store = "store-a")
+tar_read(read_count, store = "store-b")
+file.exists(paste0(tar_read(bam_sample_1, store = "store-b"), ".bai"))
+```
+
+The aligner ran once. Group B's `targets` store holds the alignment group A
+computed, with its index. The shared targets have different names and read
+files in different places, but the key sees the same code applied to the
+same bytes. The names of the targets the command refers to are part of its
+code, so both pipelines call them `reads` and `reference`.
+
+## A long model fit survives a crash
+
+A fit in three stages: prepare the data, fit, and summarise. Each stage is a
+step, so a crash costs only the stage that was running. The first process is
+killed during the fit; the second resumes there.
+
+```{r}
+fit_model <- function() {
+  data <- tarshare::tarshare_step("prepare", {
+    write("prepare", "fit.log", append = TRUE)
+    data.frame(x = 1:20, y = 2 * (1:20) + rep(c(-1, 1), 10))
+  })
+  model <- tarshare::tarshare_step("fit", {
+    write("fit", "fit.log", append = TRUE)
+    if (!file.exists("fit.crashed")) {
+      file.create("fit.crashed")
+      tools::pskill(Sys.getpid())
+    }
+    stats::coef(stats::lm(y ~ x, data = data))
+  })
+  tarshare::tarshare_step("summarise", {
+    write("summarise", "fit.log", append = TRUE)
+    round(model, 3)
+  })
+}
+run_fit <- function(url, mirror, fit_model) {
+  store <- tarshare::tarshare_connect(url = url, mirror = mirror)
+  tarshare::tarshare_run(fit_model(), store)
+}
+
+crashed <- callr::r_bg(run_fit, list(server$url, "mirror-fit-1", fit_model))
+crashed$wait()
+callr::r(run_fit, list(server$url, "mirror-fit-2", fit_model))
+readLines("fit.log")
+```
+
+`prepare` ran once. `fit` ran twice, because its first run died before its
+value was recorded; `summarise` ran once, after the resumed fit.
+
+## A job queue with two workers
+
+One process queues work; two worker processes drain the queue. Each call
+here scores one sample. The workers stop after a second without new calls.
+
+```{r}
+store <- tarshare_connect(url = server$url, mirror = "mirror-queue")
+samples <- c("s1", "s2", "s3", "s4", "s5", "s6")
+keys <- vapply(samples, function(sample) {
+  tarshare_spawn(store, "score", sample)
+}, character(1))
+
+drain <- function(url, mirror) {
+  store <- tarshare::tarshare_connect(url = url, mirror = mirror)
+  tarshare::tarshare_worker(store, list(score = function(sample) {
+    sum(utf8ToInt(sample))
+  }), idle = 1)
+}
+workers <- lapply(c("mirror-w1", "mirror-w2"), function(mirror) {
+  callr::r_bg(drain, list(server$url, mirror))
+})
+scores <- vapply(keys, function(key) tarshare_await(store, key, timeout = 60), numeric(1))
+scores
+invisible(lapply(workers, function(process) process$wait()))
+sum(vapply(workers, function(process) process$get_result(), integer(1)))
+table(tarshare_calls(store)$state)
+```
+
+Every call ran once, on whichever worker took it first.
+
+## From a laptop session to a served store
+
+A pipeline starts on a laptop with a store in a directory, opened by the R
+process that runs the pipeline. When the group grows, the same directory is
+served and the pipeline reads the store description from an environment
+variable; the code of the targets does not change, so every result is a hit.
+
+```{r}
+tar_script({
+  library(targets)
+  library(tarshare)
+  store <- if (nzchar(Sys.getenv("TARSHARE_SERVED"))) {
+    tarshare_connect(url = Sys.getenv("TARSHARE_SERVED"), mirror = "mirror-team")
+  } else {
+    tarshare_connect(path = "laptop")
+  }
+  simulate <- function(n) {
+    write("simulate", "simulate.log", append = TRUE)
+    cumsum(rep(c(1, -1, 2), length.out = n))
+  }
+  list(tar_shared(walk, simulate(9), store))
+}, script = "laptop.R", ask = FALSE)
+
+Sys.setenv(TARSHARE_SERVED = "")
+tar_make(script = "laptop.R", store = "store-laptop", reporter = "silent")
+
+team <- tarshare_serve("laptop")
+Sys.setenv(TARSHARE_SERVED = team$url)
+tar_make(script = "laptop.R", store = "store-team", reporter = "silent", callr_function = NULL)
+tar_read(walk, store = "store-team")
+readLines("simulate.log")
+```
+
+`tar_make()` ran the laptop pipeline in its own R process, which released
+the store database when it ended, so the server could open it. The served store found the result the laptop
+computed.
+
+```{r, include = FALSE}
+tarshare_disconnect(store)
+tarshare_stop(team)
+tarshare_stop(server)
+Sys.unsetenv(c("TARSHARE_URL", "TARSHARE_SERVED"))
+```
