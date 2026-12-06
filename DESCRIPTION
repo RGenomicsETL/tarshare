@@ -40,7 +40,7 @@ Suggests:
     rmarkdown,
     tinytest (>= 1.4.1)
 Additional_repositories: https://rgenomicsetl.r-universe.dev
-Remotes: RGenomicsETL/ducknng/r/Rducknng
+Remotes: Rducknng=github::RGenomicsETL/ducknng/r/Rducknng
 VignetteBuilder: knitr
 Roxygen: list(markdown = TRUE)
 Config/roxygen2/version: 8.1.1
