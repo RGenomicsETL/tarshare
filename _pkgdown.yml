@@ -54,3 +54,4 @@ reference:
 - title: internal
   contents:
   - tarshare_cas
+  - tarshare-package

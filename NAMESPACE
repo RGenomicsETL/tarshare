@@ -39,6 +39,7 @@ export(tarshare_spawn)
 export(tarshare_step)
 export(tarshare_stop)
 export(tarshare_worker)
+importFrom(duckdb,duckdb)
 importFrom(vctrs,
   vec_cast,
   vec_proxy,
