@@ -60,8 +60,8 @@ ducknng provides the kernel:
 |---|---|---|
 | K1 | Fixed verb: one registered method runs one SQL statement; arbitrary SQL is not registered | Exists: `ducknng_register_sql_method`, `ducknng_unregister_family` |
 | K2 | Caller context in SQL, with the delivering pipe | `ducknng_request_subject()` returns `pipe_id` |
-| K3 | Pipe-close hook: registered SQL runs when an admitted pipe closes, with `ducknng_request_subject()` describing that pipe | In progress: `ducknng_register_pipe_close_hook()` |
-| K4 | Timer hook: registered SQL runs every N ms on any service, with run and failure counts | In progress: `ducknng_register_timer_hook()` replaces `ducknng_register_http_worker()` |
+| K3 | Pipe-close hook: registered SQL runs when an admitted pipe closes, with `ducknng_request_subject()` describing that pipe | `ducknng_register_pipe_close_hook()` |
+| K4 | Timer hook: registered SQL runs every N ms on any service, with run and failure counts | `ducknng_register_timer_hook()`; `ducknng_list_hooks()` reports both kinds |
 | K5 | Blob verbs through DuckDB's file system: create-only put hashed while written, ranged get, size | To build; `DUCKDB_FILE_FLAG_CREATE_NEW` exists, list, stat and delete do not |
 | K6 | Change notification: a verb that changes a call publishes on a PUB socket; NNG clients subscribe directly, HTTP clients through `ducknng_add_event_route` as Server-Sent Events | Subscription side exists; publishing from a SQL method is to check |
 
@@ -114,7 +114,7 @@ that target factories share across the targets ecosystem.
 
 | Phase | Work | Done when |
 |---|---|---|
-| 1 | ducknng K3, K4 | A killed client frees its lease row; a timer fires on an NNG-only service |
+| 1 | ducknng K3, K4 | Done: a closed client frees its lease row; a timer fires on an NNG-only service |
 | 2 | ducknng K5; probe create-only on local disk and an S3-compatible store | Two concurrent puts of one hash leave one object on both |
 | 3 | Rducks R2 | Killing a worker fails its call and the next call succeeds |
 | 4 | tarshare server: schema and verbs as SQL methods, handlers through Rducks; `serve.R` and `manifest.tsv` go | The existing tarshare tests pass against the new server; the TLA+ spec is re-checked against the new transitions |
