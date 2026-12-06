@@ -228,8 +228,8 @@ CanardAbsurd and of tarshare 0.1 find their functions here:
 | Steps, spawn, await, workers, cancellation, attempts | Built. `ca_sleep()` is not |
 | Join with `targets` | Built. A killed `tar_make()` resumes at the recorded step from any project |
 | Objects in DuckLake on a directory or `s3://` | Built and tested against MinIO |
-| Rducknng on Windows through r-universe | Outside this repository |
-| Archive CanardAbsurd; delete ducknng's `examples/durable_workflows` | Not done |
+| Rducknng binaries from r-universe | Linux, macOS, Windows x86_64 |
+| CanardAbsurd | Archived; its README points here |
 | Index in PostgreSQL, change notification, presigned transfer | Later |
 
 ## Risks

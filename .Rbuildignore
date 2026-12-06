@@ -3,7 +3,6 @@
 ^\.gitignore$
 ^.*\.Rcheck$
 ^tarshare_.*\.tar\.gz$
-^REVIEW\.md$
 ^README\.Rmd$
 ^_pkgdown\.yml$
 ^docs$
