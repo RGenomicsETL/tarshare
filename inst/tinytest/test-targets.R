@@ -1,10 +1,10 @@
 library(tarshare)
 
-tarshare_test_project <- function(cache, name = "result", input = 3L,
+tarshare_test_project <- function(shared, name = "result", input = 3L,
                                 context = quote(list())) {
   project <- tempfile("tarshare-project-")
   dir.create(project)
-  tarshare_test_write_project(project, cache, name, input, context)
+  tarshare_test_write_project(project, shared, name, input, context)
   project
 }
 
@@ -12,10 +12,10 @@ tarshare_test_write_script <- function(project, pipeline) {
   dput(pipeline, file = file.path(project, "_targets.R"))
 }
 
-tarshare_test_write_project <- function(project, cache, name = "result", input = 3L,
+tarshare_test_write_project <- function(project, shared, name = "result", input = 3L,
                                       context = quote(list())) {
   pipeline <- bquote({
-    cache <- tarshare::tarshare_cache(.(cache))
+    shared <- tarshare::tarshare_connect(path = .(shared))
     record <- function(x) {
       cat("run\n", file = "calls.log", append = TRUE)
       x * 2L
@@ -23,7 +23,7 @@ tarshare_test_write_project <- function(project, cache, name = "result", input =
 
     list(
       targets::tar_target(input, .(input)),
-      tarshare::tar_shared(.(as.name(name)), record(input), cache,
+      tarshare::tar_shared(.(as.name(name)), record(input), shared,
         branch_context = .(context), packages = character())
     )
   })
@@ -48,9 +48,9 @@ tarshare_test_calls <- function(project) {
   if (file.exists(path)) length(readLines(path)) else 0L
 }
 
-tarshare_test_write_branches <- function(project, cache, name, values) {
+tarshare_test_write_branches <- function(project, shared, name, values) {
   pipeline <- bquote({
-    cache <- tarshare::tarshare_cache(.(cache))
+    shared <- tarshare::tarshare_connect(path = .(shared))
     record <- function(x) {
       cat(x, "\n", file = "calls.log", append = TRUE)
       x * 2L
@@ -58,7 +58,7 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 
     list(
       targets::tar_target(input, .(values)),
-      tarshare::tar_shared(.(as.name(name)), record(input), cache,
+      tarshare::tar_shared(.(as.name(name)), record(input), shared,
         pattern = map(input), packages = character())
     )
   })
@@ -67,10 +67,10 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 
 # independent stores and renamed targets reuse a computation
 (function() {
-  cache <- tempfile("tarshare-cache-")
-  first <- tarshare_test_project(cache)
-  second <- tarshare_test_project(cache, name = "renamed")
-  on.exit(unlink(c(cache, first, second), recursive = TRUE))
+  shared <- tempfile("tarshare-shared-")
+  first <- tarshare_test_project(shared)
+  second <- tarshare_test_project(shared, name = "renamed")
+  on.exit(unlink(c(shared, first, second), recursive = TRUE))
 
   tarshare_test_make(first)
   tarshare_test_make(second)
@@ -87,17 +87,17 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 
 # changed upstream values miss and reverting recovers shared results
 (function() {
-  cache <- tempfile("tarshare-cache-")
-  project <- tarshare_test_project(cache)
-  on.exit(unlink(c(cache, project), recursive = TRUE))
+  shared <- tempfile("tarshare-shared-")
+  project <- tarshare_test_project(shared)
+  on.exit(unlink(c(shared, project), recursive = TRUE))
 
   tarshare_test_make(project)
-  tarshare_test_write_project(project, cache, input = 4L)
+  tarshare_test_write_project(project, shared, input = 4L)
   tarshare_test_make(project)
   expect_identical(tarshare_test_read(project, "result"), 8L)
   expect_identical(tarshare_test_calls(project), 2L)
 
-  tarshare_test_write_project(project, cache, input = 3L)
+  tarshare_test_write_project(project, shared, input = 3L)
   tarshare_test_make(project)
   expect_identical(tarshare_test_read(project, "result"), 6L)
   expect_identical(tarshare_test_calls(project), 2L)
@@ -105,13 +105,13 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 
 # runtime context remains a targets dependency
 (function() {
-  cache <- tempfile("tarshare-cache-")
+  shared <- tempfile("tarshare-shared-")
   project <- tempfile("tarshare-project-")
   dir.create(project)
-  on.exit(unlink(c(cache, project), recursive = TRUE))
+  on.exit(unlink(c(shared, project), recursive = TRUE))
   write_project <- function(revision) {
     pipeline <- bquote({
-      cache <- tarshare::tarshare_cache(.(cache))
+      shared <- tarshare::tarshare_connect(path = .(shared))
       record <- function() {
         cat("run\n", file = "calls.log", append = TRUE)
         7L
@@ -119,7 +119,7 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 
       list(
         targets::tar_target(revision, .(revision)),
-        tarshare::tar_shared(result, record(), cache,
+        tarshare::tar_shared(result, record(), shared,
           branch_context = list(release = revision), packages = character())
       )
     })
@@ -136,14 +136,14 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 
 # dynamic branches reuse their effective input values across stores
 (function() {
-  cache <- tempfile("tarshare-cache-")
+  shared <- tempfile("tarshare-shared-")
   first <- tempfile("tarshare-project-")
   second <- tempfile("tarshare-project-")
   dir.create(first)
   dir.create(second)
-  on.exit(unlink(c(cache, first, second), recursive = TRUE))
-  tarshare_test_write_branches(first, cache, "result", c(2L, 3L))
-  tarshare_test_write_branches(second, cache, "renamed", c(3L, 4L))
+  on.exit(unlink(c(shared, first, second), recursive = TRUE))
+  tarshare_test_write_branches(first, shared, "result", c(2L, 3L))
+  tarshare_test_write_branches(second, shared, "renamed", c(3L, 4L))
   tarshare_test_make(first)
   tarshare_test_make(second)
   expect_identical(unname(tarshare_test_read(first, "result")), c(4L, 6L))
@@ -154,14 +154,14 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 
 # default tar_make subprocesses share dynamic results
 (function() {
-  cache <- tempfile("tarshare-cache-")
+  shared <- tempfile("tarshare-shared-")
   first <- tempfile("tarshare-project-")
   second <- tempfile("tarshare-project-")
   dir.create(first)
   dir.create(second)
-  on.exit(unlink(c(cache, first, second), recursive = TRUE))
-  tarshare_test_write_branches(first, cache, "result", c(2L, 3L))
-  tarshare_test_write_branches(second, cache, "renamed", c(3L, 4L))
+  on.exit(unlink(c(shared, first, second), recursive = TRUE))
+  tarshare_test_write_branches(first, shared, "result", c(2L, 3L))
+  tarshare_test_write_branches(second, shared, "renamed", c(3L, 4L))
   run_subprocess <- function(project) {
     old <- setwd(project)
     on.exit(setwd(old))
@@ -178,15 +178,15 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 
 # replicate context gives distinct reproducible branch RNG streams
 (function() {
-  cache <- tempfile("tarshare-cache-")
+  shared <- tempfile("tarshare-shared-")
   first <- tempfile("tarshare-project-")
   second <- tempfile("tarshare-project-")
   dir.create(first)
   dir.create(second)
-  on.exit(unlink(c(cache, first, second), recursive = TRUE))
+  on.exit(unlink(c(shared, first, second), recursive = TRUE))
   write_project <- function(project, name) {
     pipeline <- bquote({
-      cache <- tarshare::tarshare_cache(.(cache))
+      shared <- tarshare::tarshare_connect(path = .(shared))
       draw <- function() {
         cat("run\n", file = "calls.log", append = TRUE)
         stats::runif(1)
@@ -194,7 +194,7 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 
       list(
         targets::tar_target(replicate_id, 1:3),
-        tarshare::tar_shared(.(as.name(name)), draw(), cache,
+        tarshare::tar_shared(.(as.name(name)), draw(), shared,
           pattern = map(replicate_id),
           branch_context = list(replicate = replicate_id),
           packages = character())
@@ -216,16 +216,16 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 
 # the raw factory preserves runtime context and seed expressions
 (function() {
-  cache <- tempfile("tarshare-cache-")
+  shared <- tempfile("tarshare-shared-")
   project <- tempfile("tarshare-project-")
   dir.create(project)
-  on.exit(unlink(c(cache, project), recursive = TRUE))
+  on.exit(unlink(c(shared, project), recursive = TRUE))
   pipeline <- bquote({
-    cache <- tarshare::tarshare_cache(.(cache))
+    shared <- tarshare::tarshare_connect(path = .(shared))
     list(
       targets::tar_target(input, 1:2),
-      tarshare::tar_tarshare_raw(
-        "result", quote(input * 2L), cache, pattern = quote(map(input)),
+      tarshare::tar_shared_raw(
+        "result", quote(input * 2L), shared, pattern = quote(map(input)),
         branch_context = quote(list(replicate = input)), seed = quote(input),
         packages = character()
       )
@@ -238,17 +238,17 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
   expect_identical(unname(tarshare_test_read(project, "result")), c(2L, 4L))
 })()
 
-# file targets reuse complete cache-owned bundles across stores
+# file targets reuse complete shared-owned bundles across stores
 (function() {
-  cache <- tempfile("tarshare-cache-")
+  shared <- tempfile("tarshare-shared-")
   first <- tempfile("tarshare-project-")
   second <- tempfile("tarshare-project-")
   dir.create(first)
   dir.create(second)
-  on.exit(unlink(c(cache, first, second), recursive = TRUE))
+  on.exit(unlink(c(shared, first, second), recursive = TRUE))
   write_project <- function(project, name) {
     pipeline <- bquote({
-      cache <- tarshare::tarshare_cache(.(cache))
+      shared <- tarshare::tarshare_connect(path = .(shared))
       write_bundle <- function(x) {
         cat("run\n", file = "calls.log", append = TRUE)
         paths <- c(tarshare::tarshare_path("data.txt"),
@@ -260,7 +260,7 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 
       list(
         targets::tar_target(input, 3L),
-        tarshare::tar_shared(.(as.name(name)), write_bundle(input), cache,
+        tarshare::tar_shared(.(as.name(name)), write_bundle(input), shared,
           format = "file", packages = character())
       )
     })
@@ -285,12 +285,12 @@ tarshare_test_write_branches <- function(project, cache, name, values) {
 })()
 
 tarshare_test_file_identity_branches <- function(iteration) {
-  cache <- tempfile("tarshare-cache-")
+  shared <- tempfile("tarshare-shared-")
   first <- tempfile("tarshare-project-")
   second <- tempfile("tarshare-project-")
   dir.create(first)
   dir.create(second)
-  on.exit(unlink(c(cache, first, second), recursive = TRUE))
+  on.exit(unlink(c(shared, first, second), recursive = TRUE))
   first_paths <- c("input-one.txt", "input-two.txt")
   second_paths <- c("relocated-one.txt", "relocated-two.txt")
   contents <- c("first", "second")
@@ -307,7 +307,7 @@ tarshare_test_file_identity_branches <- function(iteration) {
     inputs <- as.call(c(list(constructor), files))
 
     pipeline <- bquote({
-      cache <- tarshare::tarshare_cache(.(cache))
+      shared <- tarshare::tarshare_connect(path = .(shared))
       read_input <- function(path) {
         stopifnot(inherits(path, "tarshare_file"),
                   length(attr(path, "tarshare_id")) == length(path))
@@ -317,7 +317,7 @@ tarshare_test_file_identity_branches <- function(iteration) {
 
       list(
         targets::tar_target(inputs, .(inputs), iteration = .(iteration)),
-        tarshare::tar_shared(.(as.name(name)), read_input(inputs), cache,
+        tarshare::tar_shared(.(as.name(name)), read_input(inputs), shared,
           pattern = map(inputs), iteration = "list", packages = character())
       )
     })

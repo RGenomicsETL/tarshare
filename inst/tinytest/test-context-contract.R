@@ -4,14 +4,14 @@ library(tarshare)
 (function() {
   root <- tempfile("tarshare-context-")
   on.exit(unlink(root, recursive = TRUE))
-  cache <- tarshare_cache(root)
+  shared <- tarshare_connect(path = root)
   old <- options(tarshare.test.scale = 2L)
   on.exit(options(old), add = TRUE)
-  run <- function() suppressMessages(tarshare_run(getOption("tarshare.test.scale"), cache))
+  run <- function() suppressMessages(tarshare_run(getOption("tarshare.test.scale"), shared))
   expect_identical(run(), 2L)
   options(tarshare.test.scale = 3L)
   expect_identical(run(), 2L)
-  safe <- function() suppressMessages(tarshare_run(getOption("tarshare.test.scale"), cache,
+  safe <- function() suppressMessages(tarshare_run(getOption("tarshare.test.scale"), shared,
     context = tarshare_context(options = "tarshare.test.scale")))
   expect_identical(safe(), 3L)
   options(tarshare.test.scale = 2L)
@@ -25,11 +25,12 @@ library(tarshare)
   expect_false(identical(first$key, second$key))
   root <- tempfile("tarshare-dedup-")
   on.exit(unlink(root, recursive = TRUE))
-  cache <- tarshare_cache(root)
-  expect_identical(suppressMessages(tarshare_run(1L + 1L, cache)), 2L)
-  expect_identical(suppressMessages(tarshare_run(2L, cache)), 2L)
-  expect_length(list.dirs(file.path(root, "actions"), recursive = FALSE), 2L)
-  expect_length(list.dirs(file.path(root, "objects"), recursive = FALSE), 1L)
+  shared <- tarshare_connect(path = root)
+  expect_identical(suppressMessages(tarshare_run(1L + 1L, shared)), 2L)
+  expect_identical(suppressMessages(tarshare_run(2L, shared)), 2L)
+  refs <- tarshare_references(shared)
+  expect_identical(length(unique(refs$key)), 2L)
+  expect_identical(length(unique(refs$object)), 1L)
 })()
 
 # Context is now eager even when the command reads ambient state directly.
@@ -39,9 +40,9 @@ library(tarshare)
   on.exit(unlink(root, recursive = TRUE))
   script <- file.path(root, "_targets.R")
   pipeline <- bquote({
-    cache <- tarshare::tarshare_cache(.(file.path(root, "cache")))
+    shared <- tarshare::tarshare_connect(path = .(file.path(root, "shared")))
     list(tarshare::tar_shared(
-      result, getOption("tarshare.test.scale"), cache,
+      result, getOption("tarshare.test.scale"), shared,
       context = list(scale = getOption("tarshare.test.scale")),
       packages = character()
     ))
@@ -74,9 +75,9 @@ library(tarshare)
   script <- file.path(root, "_targets.R")
   pipeline <- bquote({
     resource <- .(resource)
-    cache <- tarshare::tarshare_cache(.(file.path(root, "cache")))
+    shared <- tarshare::tarshare_connect(path = .(file.path(root, "shared")))
     list(tarshare::tar_shared(
-      result, readLines(resource), cache,
+      result, readLines(resource), shared,
       context = tarshare::tarshare_context(
         version = "unchanged", files = list(tool = resource)
       ),
@@ -97,8 +98,8 @@ library(tarshare)
   expect_identical(targets::tar_read_raw("result", store = a), "version two")
   expect_identical(targets::tar_read_raw("result", store = b), "version two")
   expect_error(tarshare_context(state = new.env()), "live environments")
-  cache <- tarshare_cache(file.path(root, "cache"))
-  expect_error(tar_tarshare_raw("x", quote(1L), cache,
+  shared <- tarshare_connect(path = file.path(root, "shared"))
+  expect_error(tar_shared_raw("x", quote(1L), shared,
     context = quote(list(x = upstream))), "branch_context")
 })()
 
