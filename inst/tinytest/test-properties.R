@@ -143,7 +143,7 @@ run_here <- function(store, log) {
   expect_error(tarshare:::tarshare_rpc(store, "publish", list(key = key, object = strrep("d", 64L),
                                                               format = "rds", owner = "t")),
                class = "tarshare_storage_error")
-  tarshare:::tarshare_rpc(store, "put", list(hash = strrep("e", 64L), seq = 0L, data = "AAAA"))
+  tarshare:::tarshare_rpc(store, "put", list(hash = strrep("e", 64L), seq = 0L), body = as.raw(c(0, 0, 0)))
   expect_error(tarshare:::tarshare_rpc(store, "put_end", list(hash = strrep("e", 64L), chunks = 1L)),
                "do not match")
   expect_identical(tarshare:::tarshare_rpc(store, "claim", list(key = key, owner = "t"))$state,

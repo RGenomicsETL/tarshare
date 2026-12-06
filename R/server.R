@@ -67,9 +67,14 @@ tarshare_serve <- function(path = NULL, url = "tcp://127.0.0.1:0", objects = NUL
     DBI::dbGetQuery(con, "SELECT ducknng_register_sql_method(?, ?, '{}')",
                     params = list(paste0("tarshare_", name), verbs$methods[[name]]))
   }
+  # One chunk plus its JSON fields in a request, or one chunk in a reply.
+  frame <- tarshare_chunk_size + 2^16
+  tarshare_server_sql(con,
+    sprintf("SELECT ducknng_set_method_limits('tarshare_put', %.0f, 0)", frame),
+    sprintf("SELECT ducknng_set_method_limits('tarshare_get', 0, %.0f)", frame))
   started <- DBI::dbGetQuery(con, sprintf(
     "SELECT ducknng_start_server(?, ?, 1, %.0f, 300000, %s::UBIGINT) AS ok",
-    16 * 2^20, format(tls_id, scientific = FALSE)
+    frame, format(tls_id, scientific = FALSE)
   ), params = list(server$service, url))$ok
   if (!isTRUE(started)) tarshare_storage_error("The store listener did not start.")
   server$url <- DBI::dbGetQuery(con, "SELECT listen FROM ducknng_list_servers() WHERE name = ?",
@@ -229,8 +234,9 @@ tarshare_url_check <- function(url, tls, insecure) {
 }
 
 # The verbs are SQL owned by the server. Each runs in one transaction and binds
-# the request JSON as its only parameter; `@name` reads one field from it. The
-# reply is the first value of the last statement.
+# the request JSON as $1, where `@name` reads one field, and a raw body as $2.
+# The reply is the first value of the last statement: bytes for a BLOB, JSON
+# otherwise.
 tarshare_verbs <- function(service, objects, lake) {
   pipe <- "(SELECT pipe_id FROM ducknng_request_subject())"
   live <- sprintf("(SELECT pipe_id FROM ducknng_list_pipes('%s'))", service)
@@ -294,7 +300,7 @@ tarshare_verbs <- function(service, objects, lake) {
         WHERE EXISTS (SELECT 1 FROM {objects} WHERE hash = @hash) ON CONFLICT DO NOTHING;
       SELECT to_json(EXISTS (SELECT 1 FROM holds WHERE pipe = {pipe} AND hash = @hash));",
     put = "
-      INSERT INTO staged VALUES ({pipe}, @hash, (@seq)::INTEGER, from_base64(@data))
+      INSERT INTO staged VALUES ({pipe}, @hash, (@seq)::INTEGER, $2)
         ON CONFLICT DO NOTHING;
       SELECT to_json(true);",
     put_end = paste("
@@ -313,7 +319,7 @@ tarshare_verbs <- function(service, objects, lake) {
     get = "
       SELECT error('tarshare_storage_error: Missing object chunk ' || @hash)
         WHERE NOT EXISTS (SELECT 1 FROM {objects} WHERE chunk = @hash || '/' || @seq);
-      SELECT to_base64(bytes) FROM {objects} WHERE chunk = @hash || '/' || @seq;",
+      SELECT bytes FROM {objects} WHERE chunk = @hash || '/' || @seq;",
     retain = "
       INSERT INTO pins SELECT @owner, k
         FROM (SELECT unnest((($1::JSON)->'keys')::VARCHAR[]) AS k)

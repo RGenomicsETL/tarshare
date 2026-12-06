@@ -7,10 +7,12 @@ if (!nzchar(Sys.getenv("TARSHARE_TEST_LARGE"))) exit_file("TARSHARE_TEST_LARGE i
 (function() {
   fixture <- store_fixture()
   on.exit(store_cleanup(fixture))
+  # Mebibyte i holds bytes (j + i) mod 256; each is a slice of one buffer.
+  buffer <- as.raw(rep_len(0:255, 2^20 + 256))
   produce <- function() {
     path <- tarshare_path("large.bin")
     output <- file(path, "wb")
-    for (i in seq_len(256)) writeBin(as.raw((rep_len(0:255, 2^20) + i) %% 256), output)
+    for (i in seq_len(256)) writeBin(buffer[(i %% 256) + seq_len(2^20)], output)
     close(output)
     path
   }

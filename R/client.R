@@ -136,28 +136,26 @@ tarshare_live <- function(store) {
   live
 }
 
-# One request. `payload` is SQL text for the JSON payload with `?` bound to
-# `binding`; replies are decoded from JSON, or from base64 when `raw = TRUE`.
-tarshare_rpc <- function(store, method, fields = list(), payload = "?",
-                         binding = NULL, raw = FALSE) {
+# One request. `fields` become the JSON payload and `body`, a raw vector, is
+# sent after it as raw bytes. A reply is decoded from JSON, or returned as a
+# raw vector when `raw = TRUE`.
+tarshare_rpc <- function(store, method, fields = list(), body = NULL, raw = FALSE) {
   live <- tarshare_live(store)
-  if (is.null(binding) && !length(fields)) binding <- "{}"
-  if (is.null(binding)) {
-    binding <- as.character(jsonlite::toJSON(fields, auto_unbox = TRUE, null = "null",
-                                             digits = NA))
-  }
-  reply <- if (raw) {
-    "from_base64(trim(ducknng_frame_payload_text(f), '\"'))"
+  binding <- if (length(fields)) {
+    as.character(jsonlite::toJSON(fields, auto_unbox = TRUE, null = "null", digits = NA))
   } else {
-    "ducknng_frame_payload_text(f)"
+    "{}"
   }
+  reply <- if (raw) "ducknng_frame_payload(f)" else "ducknng_frame_payload_text(f)"
+  call <- if (is.null(body)) "ducknng_encode_rpc_call(?, ?)" else "ducknng_encode_rpc_body_call(?, ?, ?)"
+  params <- list(paste0("tarshare_", method), binding)
+  if (!is.null(body)) params <- c(params, list(list(body)))
   sql <- sprintf(paste(
     "SELECT ducknng_frame_error_text(f) AS error, %s AS reply FROM",
-    "(SELECT ducknng_request_socket_raw(%s::UBIGINT,",
-    "ducknng_encode_rpc_call(?, %s), %.0f) AS f)"
-  ), reply, live$socket, payload, store$timeout * 1000)
+    "(SELECT ducknng_request_socket_raw(%s::UBIGINT, %s, %.0f) AS f)"
+  ), reply, live$socket, call, store$timeout * 1000)
   result <- tryCatch(
-    DBI::dbGetQuery(live$con, sql, params = list(paste0("tarshare_", method), binding)),
+    DBI::dbGetQuery(live$con, sql, params = params),
     error = function(error) {
       tarshare_abort("tarshare_transport_error",
                      paste0("Store request '", method, "' failed: ", conditionMessage(error)),
@@ -172,11 +170,13 @@ tarshare_rpc <- function(store, method, fields = list(), payload = "?",
                    paste0("Store request '", method, "' failed: ", result$error[[1L]]))
   }
   value <- result$reply[[1L]]
-  if (raw) return(value)
+  if (raw) return(if (is.null(value)) raw(0) else value)
   jsonlite::fromJSON(value, simplifyVector = TRUE)
 }
 
-tarshare_chunk_size <- 512 * 1024
+# Request and reply limits are set from this size on the server, so both ends
+# agree on how large one chunk may be.
+tarshare_chunk_size <- 8 * 1024 * 1024
 
 # An object is a byte stream sent in chunks; its ID is the SHA-256 of the
 # concatenated hexadecimal SHA-256 of each chunk, which the server checks.
@@ -199,32 +199,13 @@ tarshare_upload <- function(store, file) {
   if (isTRUE(tarshare_rpc(store, "have", list(hash = chunks$hash)))) return(chunks$hash)
   input <- file(file, "rb")
   on.exit(close(input), add = TRUE)
-  payload <- sprintf("'{\"hash\":\"%s\",\"seq\":' || ? || ',\"data\":\"' || to_base64(?::BLOB) || '\"}'",
-                     chunks$hash)
-  live <- tarshare_live(store)
   for (seq in seq_len(chunks$n) - 1L) {
-    bytes <- readBin(input, "raw", tarshare_chunk_size)
-    tarshare_rpc_put(store, live, payload, seq, bytes)
+    tarshare_rpc(store, "put", list(hash = chunks$hash, seq = seq),
+                 body = readBin(input, "raw", tarshare_chunk_size))
   }
   tarshare_rpc(store, "put_end", list(hash = chunks$hash, chunks = chunks$n))
   tarshare_rpc(store, "put_hold", list(hash = chunks$hash))
   chunks$hash
-}
-
-tarshare_rpc_put <- function(store, live, payload, seq, bytes) {
-  sql <- sprintf(paste(
-    "SELECT ducknng_frame_error_text(f) AS error FROM",
-    "(SELECT ducknng_request_socket_raw(%s::UBIGINT,",
-    "ducknng_encode_rpc_call('tarshare_put', %s), %.0f) AS f)"
-  ), live$socket, payload, store$timeout * 1000)
-  error <- tryCatch(
-    DBI::dbGetQuery(live$con, sql, params = list(as.character(seq), list(bytes)))$error,
-    error = function(error) {
-      tarshare_abort("tarshare_transport_error",
-                     paste("Store upload failed:", conditionMessage(error)), parent = error)
-    })
-  if (!is.na(error)) tarshare_server_error(error, "put")
-  invisible(NULL)
 }
 
 # Objects: a 16-digit hexadecimal length, the serialized record, then the bytes
@@ -255,7 +236,8 @@ tarshare_store_value <- function(store, record, root = NULL) {
 }
 
 # Download an object into the mirror once, check it and unpack its files. A
-# `local` object file with the same ID is unpacked without a download.
+# `local` object file is the one this client uploaded under that ID, so it is
+# unpacked without a download or a second hash.
 tarshare_fetch <- function(store, object, local = NULL) {
   if (!grepl("^[0-9a-f]{64}$", object)) tarshare_storage_error("Invalid object ID from the store.")
   entry <- file.path(store$mirror, object)
@@ -271,7 +253,7 @@ tarshare_fetch <- function(store, object, local = NULL) {
   tarshare_mkdir(stage)
   on.exit(unlink(stage, recursive = TRUE), add = TRUE)
   file <- if (is.null(local)) tarshare_download(store, object, stage) else local
-  if (!identical(tarshare_chunks(file)$hash, object)) {
+  if (is.null(local) && !identical(tarshare_chunks(file)$hash, object)) {
     tarshare_storage_error(paste("Downloaded object does not match its ID:", object))
   }
   record <- tarshare_object_unpack(file, stage)

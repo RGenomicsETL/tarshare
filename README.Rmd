@@ -224,8 +224,6 @@ file inputs, branch context and seeds.
 - **Writers are trusted.** Reading a result deserializes an R object, and the
   server does not authenticate clients. TLS authenticates the server to its
   clients; restrict who can reach the port.
-- **Transfers go through SQL.** Objects move in 512 KiB chunks encoded as
-  base64 inside the RPC payload, slower than a file copy for large results.
 
 ## How it works
 

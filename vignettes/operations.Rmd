@@ -80,7 +80,7 @@ The store database, `tarshare.duckdb` in the store directory, holds:
 - `pins`: one row per owner and key that keeps a result alive;
 - `steps`: recorded step values of keys not yet published;
 - `calls`: task calls with their handler, input, state and attempts;
-- `objects`: content objects in chunks of at most 512 KiB, addressed by a
+- `objects`: content objects in chunks of at most 8 MiB, addressed by a
   hash of their content.
 
 Leases, uploads in progress and the objects a client is about to publish

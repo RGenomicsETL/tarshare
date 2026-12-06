@@ -54,8 +54,8 @@ unregistered, so a client can run nothing else.
 | `step_begin` | Lease holder only. Return the recorded object, or nothing |
 | `step_record` | Put-if-absent on a committed object; return the winner |
 | `have` | Hold an object for this connection if the store has it |
-| `put`, `put_end`, `put_hold` | Upload one chunk; verify the chunks against the object ID and commit the object; hold it for this connection |
-| `stat`, `get` | Number of chunks of an object; one chunk, base64 encoded |
+| `put`, `put_end`, `put_hold` | Upload one chunk as raw bytes; verify the chunks against the object ID and commit the object; hold it for this connection |
+| `stat`, `get` | Number of chunks of an object; one chunk as raw bytes |
 | `publish` | Put-if-absent on a committed object; pin; close the call (its lease and step records go) |
 | `retain`, `release`, `references` | Add, drop and list pins |
 | `spawn` | Queue a call with its committed input; pin it for the spawner |
@@ -99,7 +99,8 @@ The server holds two databases with different jobs:
   [DuckLake](https://ducklake.select/) whose Parquet files sit on a local
   path or in a bucket.
 
-An object is a byte stream in chunks of at most 512 KiB. Its ID is the
+An object is a byte stream in chunks of at most 8 MiB. A chunk travels as raw
+bytes after the JSON fields of its request, or as the whole reply. Its ID is the
 SHA-256 of the concatenated hexadecimal SHA-256 of its chunks, which the
 server recomputes before it commits. A value is serialized into one object;
 a file bundle is the serialized record followed by the bytes of its files.
@@ -234,10 +235,12 @@ CanardAbsurd and of tarshare 0.1 find their functions here:
 
 ## Risks
 
-- **Object size.** Objects travel as base64 inside the RPC payload, 512 KiB
-  per request, about 14 ms per chunk on loopback. The 256 MiB test gated by
-  `TARSHARE_TEST_LARGE` takes 36 s to compute and upload and 11 s to
-  download into a second mirror. A chunk is found through the single-column
+- **Object size.** Objects travel as raw bytes, 8 MiB per request. The
+  256 MiB test gated by `TARSHARE_TEST_LARGE` takes 10 s to compute and
+  upload and 3.4 s to download into a second mirror. Of the upload, ducknng
+  carries 256 MiB from R in 0.5 s; writing the chunks into the file-backed
+  `staged` table takes 5 s and copying them into `objects` another 0.6 s, so
+  every object is written to disk twice. A chunk is found through the single-column
   primary key `chunk`; DuckDB does not use a composite key for the lookup,
   and a scan reads every stored byte. Tens of gigabytes are not measured.
 - **Many small objects.** Each commit into a DuckLake writes a Parquet file
