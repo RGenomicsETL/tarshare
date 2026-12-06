@@ -49,13 +49,15 @@ tarshare_serve <- function(path = NULL, url = "tcp://127.0.0.1:0", objects = NUL
     path <- normalizePath(path, winslash = "/")
     dbdir <- file.path(path, "tarshare.duckdb")
   }
-  con <- Rducknng::rducknng_connect(dbdir = dbdir)
+  con <- tarshare_host()
   server <- structure(list(con = con, url = url, path = path, objects = objects,
                            service = paste0("tarshare-", tarshare_nonce())),
                       class = "tarshare_server")
   ok <- FALSE
-  on.exit(if (!ok) DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
-  tarshare_server_sql(con, "INSTALL json", "LOAD json")
+  on.exit(if (!ok) tarshare_stop(server), add = TRUE)
+  tarshare_server_sql(con, "INSTALL json", "LOAD json",
+                      sprintf("ATTACH %s AS store", DBI::dbQuoteString(con, dbdir)),
+                      "USE store")
   tarshare_server_schema(con, objects)
   tls_id <- if (is.null(tls)) 0 else tarshare_tls_config(con, tls, server = TRUE)
   tarshare_server_sql(con, "SELECT ducknng_unregister_family('query')")
@@ -116,12 +118,44 @@ tarshare_stop <- function(server) {
   if (!inherits(server, "tarshare_server")) {
     stop("server must be a tarshare_serve() result.", call. = FALSE)
   }
-  if (DBI::dbIsValid(server$con)) {
-    try(DBI::dbGetQuery(server$con, "SELECT ducknng_stop_server(?)",
-                        params = list(server$service)), silent = TRUE)
-    DBI::dbDisconnect(server$con, shutdown = TRUE)
+  con <- server$con
+  if (!DBI::dbIsValid(con)) return(invisible(NULL))
+  try(DBI::dbGetQuery(con, "SELECT ducknng_stop_server(?)", params = list(server$service)),
+      silent = TRUE)
+  attached <- DBI::dbGetQuery(con, "SELECT database_name FROM duckdb_databases()")$database_name
+  DBI::dbExecute(con, "USE memory")
+  for (name in intersect(c("lake", "store"), attached)) {
+    DBI::dbExecute(con, paste("DETACH", name))
   }
   invisible(NULL)
+}
+
+# Each server runs in its own in-memory host database, with the store file
+# attached; stopping a server detaches its files.
+#
+# ducknng finds the runtime of a database by a handle address that a later
+# database can reuse, so a new database may share the runtime, and with it the
+# servers and execution connections, of one opened earlier. Verbs then run on
+# the wrong database. Each host marks its runtime with a method; a new database
+# that already sees a marker is set aside and another is opened. Host
+# databases stay open until the R process ends, so no runtime refers to a
+# closed database.
+tarshare_hosts <- new.env(parent = emptyenv())
+
+tarshare_host <- function() {
+  for (attempt in seq_len(20L)) {
+    con <- Rducknng::rducknng_connect()
+    assign(as.character(length(tarshare_hosts) + 1L), con, envir = tarshare_hosts)
+    shared <- DBI::dbGetQuery(con, paste(
+      "SELECT count(*) AS n FROM ducknng_list_methods()",
+      "WHERE starts_with(name, 'tarshare_host_')"))$n
+    if (shared == 0) {
+      DBI::dbGetQuery(con, "SELECT ducknng_register_sql_method(?, 'SELECT 1', '{}')",
+                      params = list(paste0("tarshare_host_", tarshare_nonce())))
+      return(con)
+    }
+  }
+  tarshare_storage_error("Could not open a DuckDB database with its own ducknng runtime.")
 }
 
 #' @export
@@ -222,7 +256,9 @@ tarshare_url_check <- function(url, tls, insecure) {
 tarshare_verbs <- function(service, objects, lake) {
   pipe <- "(SELECT pipe_id FROM ducknng_request_subject())"
   live <- sprintf("(SELECT pipe_id FROM ducknng_list_pipes('%s'))", service)
+  # Verbs run on a connection of their own, so each selects the store first.
   fill <- function(sql) {
+    sql <- paste("USE store;", sql)
     sql <- gsub("{pipe}", pipe, sql, fixed = TRUE)
     sql <- gsub("{objects}", objects, sql, fixed = TRUE)
     sql <- gsub("{live}", live, sql, fixed = TRUE)

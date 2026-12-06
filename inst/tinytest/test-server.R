@@ -59,11 +59,11 @@ lake_suite <- function(lake, root) {
   }
 }
 
+# A host database of the package stays open, like every database ducknng serves.
 lake_available <- tryCatch({
-  con <- Rducknng::rducknng_connect()
+  con <- tarshare:::tarshare_host()
   DBI::dbExecute(con, "INSTALL ducklake")
   DBI::dbExecute(con, "LOAD ducklake")
-  DBI::dbDisconnect(con, shutdown = TRUE)
   TRUE
 }, error = function(error) FALSE)
 

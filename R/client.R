@@ -94,10 +94,9 @@ tarshare_store_check <- function(store) {
 
 tarshare_close <- function(live) {
   if (!identical(live$pid, Sys.getpid())) return(invisible(NULL))
-  if (DBI::dbIsValid(live$con)) {
+  if (!is.null(live$socket)) {
     try(DBI::dbGetQuery(live$con, sprintf("SELECT ducknng_close_socket(%s::UBIGINT)",
                                           live$socket)), silent = TRUE)
-    DBI::dbDisconnect(live$con, shutdown = TRUE)
   }
   if (!is.null(live$server)) tarshare_stop(live$server)
   invisible(NULL)
@@ -105,9 +104,7 @@ tarshare_close <- function(live) {
 
 tarshare_live <- function(store) {
   live <- tarshare_registry[[store$id]]
-  if (!is.null(live) && identical(live$pid, Sys.getpid()) && DBI::dbIsValid(live$con)) {
-    return(live)
-  }
+  if (!is.null(live) && identical(live$pid, Sys.getpid())) return(live)
   server <- NULL
   url <- store$url
   if (is.null(url)) {
@@ -115,7 +112,13 @@ tarshare_live <- function(store) {
                              objects = store$objects)
     url <- server$url
   }
-  con <- Rducknng::rducknng_connect()
+  # Client sockets of one process share one host database; see tarshare_host().
+  client <- tarshare_hosts$client
+  if (is.null(client) || !identical(client$pid, Sys.getpid())) {
+    client <- list(con = tarshare_host(), pid = Sys.getpid())
+    assign("client", client, envir = tarshare_hosts)
+  }
+  con <- client$con
   live <- list(con = con, server = server, pid = Sys.getpid(), store = store)
   opened <- FALSE
   on.exit(if (!opened) tarshare_close(live), add = TRUE)
