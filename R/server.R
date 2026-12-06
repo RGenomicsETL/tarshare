@@ -164,8 +164,10 @@ tarshare_server_schema <- function(con, objects) {
   )
   if (is.null(objects)) {
     tarshare_server_sql(con,
-      "CREATE TABLE IF NOT EXISTS objects (hash VARCHAR, seq INTEGER, bytes BLOB NOT NULL,
-         PRIMARY KEY (hash, seq))")
+      # DuckDB looks rows up through an index on one column only, so a chunk has
+      # a single key; reading `bytes` through a scan costs the whole table.
+      "CREATE TABLE IF NOT EXISTS objects (chunk VARCHAR PRIMARY KEY, hash VARCHAR NOT NULL,
+         seq INTEGER NOT NULL, bytes BLOB NOT NULL)")
     return(invisible(NULL))
   }
   tarshare_server_sql(con, "INSTALL ducklake", "LOAD ducklake", objects$setup,
@@ -174,7 +176,7 @@ tarshare_server_schema <- function(con, objects) {
             DBI::dbQuoteString(con, objects$data_path)),
     # Every object goes to a data file; inlined rows would put content in the catalog.
     "CALL lake.set_option('data_inlining_row_limit', 0)",
-    "CREATE TABLE IF NOT EXISTS lake.objects (hash VARCHAR, seq INTEGER, bytes BLOB)")
+    "CREATE TABLE IF NOT EXISTS lake.objects (chunk VARCHAR, hash VARCHAR, seq INTEGER, bytes BLOB)")
   invisible(NULL)
 }
 
@@ -237,11 +239,11 @@ tarshare_verbs <- function(service, objects, lake) {
   referenced <- "SELECT object FROM results UNION SELECT object FROM steps
     UNION SELECT input FROM calls UNION SELECT hash FROM holds UNION SELECT hash FROM staged"
   copy <- if (lake) {
-    "MERGE INTO {objects} o USING (SELECT hash, seq, bytes FROM staged
-       WHERE pipe = {pipe} AND hash = @hash) s ON o.hash = s.hash AND o.seq = s.seq
-     WHEN NOT MATCHED THEN INSERT VALUES (s.hash, s.seq, s.bytes);"
+    "MERGE INTO {objects} o USING (SELECT hash || '/' || seq AS chunk, hash, seq, bytes
+       FROM staged WHERE pipe = {pipe} AND hash = @hash) s ON o.chunk = s.chunk
+     WHEN NOT MATCHED THEN INSERT VALUES (s.chunk, s.hash, s.seq, s.bytes);"
   } else {
-    "INSERT INTO {objects} SELECT hash, seq, bytes FROM staged
+    "INSERT INTO {objects} SELECT hash || '/' || seq, hash, seq, bytes FROM staged
        WHERE pipe = {pipe} AND hash = @hash ON CONFLICT DO NOTHING;"
   }
   methods <- list(
@@ -293,12 +295,11 @@ tarshare_verbs <- function(service, objects, lake) {
       DELETE FROM staged WHERE pipe = {pipe} AND hash = @hash;
       INSERT INTO holds VALUES ({pipe}, @hash) ON CONFLICT DO NOTHING;
       SELECT to_json(true);",
-    stat = "SELECT to_json({chunks: count(*), bytes: sum(octet_length(bytes))})
-      FROM {objects} WHERE hash = @hash;",
+    stat = "SELECT to_json({chunks: count(*)}) FROM {objects} WHERE hash = @hash;",
     get = "
       SELECT error('tarshare_storage_error: Missing object chunk ' || @hash)
-        WHERE NOT EXISTS (SELECT 1 FROM {objects} WHERE hash = @hash AND seq = (@seq)::INTEGER);
-      SELECT to_base64(bytes) FROM {objects} WHERE hash = @hash AND seq = (@seq)::INTEGER;",
+        WHERE NOT EXISTS (SELECT 1 FROM {objects} WHERE chunk = @hash || '/' || @seq);
+      SELECT to_base64(bytes) FROM {objects} WHERE chunk = @hash || '/' || @seq;",
     retain = "
       INSERT INTO pins SELECT @owner, k
         FROM (SELECT unnest((($1::JSON)->'keys')::VARCHAR[]) AS k)

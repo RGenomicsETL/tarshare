@@ -94,7 +94,7 @@ The server holds two databases with different jobs:
   tables `leases`, `staged` and `holds`, which are recreated empty at start.
   It is small, needs primary keys for put-if-absent, and changes on every
   verb.
-- **The objects** are a table `objects(hash, seq, bytes)` whose location is
+- **The objects** are a table `objects(chunk, hash, seq, bytes)` whose location is
   the operator's choice: the same DuckDB file, or a
   [DuckLake](https://ducklake.select/) whose Parquet files sit on a local
   path or in a bucket.
@@ -235,8 +235,11 @@ CanardAbsurd and of tarshare 0.1 find their functions here:
 ## Risks
 
 - **Object size.** Objects travel as base64 inside the RPC payload, 512 KiB
-  per request. A 1 GiB DuckLake object is measured at the SQL level; through
-  the protocol, see the large-object test gated by `TARSHARE_TEST_LARGE`.
+  per request, about 14 ms per chunk on loopback. The 256 MiB test gated by
+  `TARSHARE_TEST_LARGE` takes 36 s to compute and upload and 11 s to
+  download into a second mirror. A chunk is found through the single-column
+  primary key `chunk`; DuckDB does not use a composite key for the lookup,
+  and a scan reads every stored byte. Tens of gigabytes are not measured.
 - **Many small objects.** Each commit into a DuckLake writes a Parquet file
   and a snapshot. Collection expires snapshots and deletes old files; the cost
   for thousands of small results is not measured.

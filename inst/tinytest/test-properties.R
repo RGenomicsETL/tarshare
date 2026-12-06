@@ -217,3 +217,45 @@ run_here <- function(store, log) {
   awaiter$wait(30000)
   expect_identical(awaiter$get_result(), 49)
 })()
+
+# A tar_make() killed inside a shared target resumes at the recorded step,
+# from another project with its own targets store.
+if (requireNamespace("targets", quietly = TRUE)) (function() {
+  fixture <- store_fixture()
+  on.exit(store_cleanup(fixture))
+  log <- file.path(fixture$root, "effects")
+  project <- function(name) {
+    dir <- file.path(fixture$root, name)
+    dir.create(dir)
+    writeLines(deparse(quote({
+      library(targets)
+      store <- tarshare::tarshare_connect(url = Sys.getenv("TARSHARE_TEST_URL"),
+                                          mirror = "mirror")
+      list(tarshare::tar_shared(fit, {
+        value <- tarshare::tarshare_step("fit", {
+          cat("fit\n", file = Sys.getenv("TARSHARE_TEST_LOG"), append = TRUE)
+          40
+        })
+        file.create(paste0(Sys.getenv("TARSHARE_TEST_LOG"), ".recorded"))
+        Sys.sleep(as.numeric(Sys.getenv("TARSHARE_TEST_SLEEP")))
+        value + 2
+      }, store))
+    })), file.path(dir, "_targets.R"))
+    dir
+  }
+  make <- function(dir, sleep) {
+    setwd(dir)
+    Sys.setenv(TARSHARE_TEST_SLEEP = sleep)
+    targets::tar_make(callr_function = NULL, reporter = "silent")
+    targets::tar_read(fit)
+  }
+  env <- c(callr::rcmd_safe_env(), TARSHARE_TEST_URL = fixture$server$url,
+           TARSHARE_TEST_LOG = log)
+  killed <- callr::r_bg(make, list(project("a"), 60), env = env, libpath = .libPaths(),
+                        supervise = TRUE)
+  wait_for(function() file.exists(paste0(log, ".recorded")))
+  killed$kill()
+  value <- callr::r(make, list(project("b"), 0), env = env, libpath = .libPaths())
+  expect_identical(value, 42)
+  expect_identical(count_lines(log), 1L)
+})()

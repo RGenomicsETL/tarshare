@@ -71,11 +71,14 @@ tarshare_run_key <- function(store, key, format, owner, localize, compute) {
     tarshare_assert_value(value)
     record$value <- value
   }
-  object <- tarshare_store_value(store, record, file.path(stage, "files"))
+  file <- tarshare_object_write(record, file.path(stage, "files"))
+  on.exit(unlink(file), add = TRUE)
+  object <- tarshare_upload(store, file)
   winner <- tarshare_rpc(store, "publish",
                          list(key = key, object = object, format = format, owner = owner))
   published <- TRUE
-  tarshare_deliver(store, tarshare_fetch(store, winner$object), localize)
+  local <- if (identical(winner$object, object)) file
+  tarshare_deliver(store, tarshare_fetch(store, winner$object, local), localize)
 }
 
 tarshare_runtime <- new.env(parent = emptyenv())

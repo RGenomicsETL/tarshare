@@ -252,8 +252,9 @@ tarshare_store_value <- function(store, record, root = NULL) {
   tarshare_upload(store, file)
 }
 
-# Download an object into the mirror once, check it and unpack its files.
-tarshare_fetch <- function(store, object) {
+# Download an object into the mirror once, check it and unpack its files. A
+# `local` object file with the same ID is unpacked without a download.
+tarshare_fetch <- function(store, object, local = NULL) {
   if (!tarshare_is_key(object)) tarshare_storage_error("Invalid object ID from the store.")
   entry <- file.path(store$mirror, object)
   if (file.exists(file.path(entry, ".complete"))) {
@@ -267,25 +268,30 @@ tarshare_fetch <- function(store, object) {
   stage <- tempfile(".stage-", tmpdir = store$mirror)
   tarshare_mkdir(stage)
   on.exit(unlink(stage, recursive = TRUE), add = TRUE)
-  file <- file.path(stage, "object")
-  stat <- tarshare_rpc(store, "stat", list(hash = object))
-  if (!isTRUE(stat$chunks > 0)) tarshare_storage_error(paste("Missing object", object))
-  output <- file(file, "wb")
-  for (seq in seq_len(stat$chunks) - 1L) {
-    writeBin(tarshare_rpc(store, "get", list(hash = object, seq = seq), raw = TRUE), output)
-  }
-  close(output)
+  file <- if (is.null(local)) tarshare_download(store, object, stage) else local
   if (!identical(tarshare_chunks(file)$hash, object)) {
     tarshare_storage_error(paste("Downloaded object does not match its ID:", object))
   }
   record <- tarshare_object_unpack(file, stage)
-  unlink(file)
+  if (is.null(local)) unlink(file)
   saveRDS(record, file.path(stage, "record.rds"))
   file.create(file.path(stage, ".complete"))
   if (!file.rename(stage, entry) && !file.exists(file.path(entry, ".complete"))) {
     tarshare_storage_error("Could not place a downloaded object in the mirror.")
   }
   list(record = readRDS(file.path(entry, "record.rds")), path = entry)
+}
+
+tarshare_download <- function(store, object, stage) {
+  file <- file.path(stage, "object")
+  stat <- tarshare_rpc(store, "stat", list(hash = object))
+  if (!isTRUE(stat$chunks > 0)) tarshare_storage_error(paste("Missing object", object))
+  output <- file(file, "wb")
+  on.exit(close(output), add = TRUE)
+  for (seq in seq_len(stat$chunks) - 1L) {
+    writeBin(tarshare_rpc(store, "get", list(hash = object, seq = seq), raw = TRUE), output)
+  }
+  file
 }
 
 tarshare_object_unpack <- function(file, stage) {
