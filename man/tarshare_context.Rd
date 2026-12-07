@@ -2,43 +2,30 @@
 % Please edit documentation in R/context.R
 \name{tarshare_context}
 \alias{tarshare_context}
-\title{Snapshot declared external computation state}
+\title{Declare execution context for shared run keys}
 \usage{
 tarshare_context(
-  ...,
-  files = list(),
-  options = character(),
-  env = character(),
   packages = character(),
-  locale = FALSE
+  extra = list(),
+  profile = c("portable", "strict")
 )
 }
 \arguments{
-\item{...}{Named immutable values, such as image digests, database snapshots,
-model releases, or explicit method definitions.}
+\item{packages}{Character vector of package names whose installed versions
+should be included in the context.}
 
-\item{files}{Named paths or \code{\link[=tarshare_file]{tarshare_file()}} descriptors for model/executable
-contents. Ordinary files are hashed once per call. Descriptors reuse their IDs.}
+\item{extra}{Optional named list of extra context values (e.g. model weights
+version, genome build, container digest).}
 
-\item{options}{Names of R options to snapshot.}
-
-\item{env}{Names of nonsecret environment variables to snapshot.}
-
-\item{packages}{Additional installed method/provider packages to fingerprint.}
-
-\item{locale}{TRUE to include the current locale string.}
+\item{profile}{Either \code{"portable"} (default) or \code{"strict"}.}
 }
 \value{
-A plain list of declared values and snapshots. It can be inspected and
-its values passed explicitly to functions instead of rereading ambient state.
+A \code{tarshare_context} object.
 }
 \description{
-Resolve this value while constructing the pipeline. The target factory embeds
-the snapshot in its command, so changes affect local targets invalidation as
-well as the shared key. This is a declaration, not discovery of hidden inputs.
-}
-\details{
-Never include credentials: targets saves command context in metadata.
-A version label alone does not identify a replaced binary or model; use its
-content identity. Directory resources require an explicit immutable ID.
+Describes the runtime environment properties that become part of a shared
+computation key. Use \code{profile = "portable"} (the default) to share results
+across machines with the same R minor version and package versions regardless
+of OS/CPU patch differences, or \code{profile = "strict"} to bind the exact OS,
+architecture, and full R version string.
 }

@@ -8,7 +8,7 @@
 \description{
 \if{html}{\figure{logo.svg}{options: style='float: right' alt='logo' width='120'}}
 
-Computes an R command once per key across processes, projects and hosts, and keeps the result in a store served over 'NNG' by a 'DuckDB' database with the 'ducknng' extension. The key covers the command code, the values and helper functions it refers to, package identities, a declared execution context and a reproducible random seed. Leases belong to the client connection, so a killed process releases its key at once; durable steps let the next process resume where it stopped, and a task queue runs named handlers with a bounded number of attempts. A target factory for 'targets' pipelines, a 'targets' content repository, R values, file bundles, owner-based retention and content objects in 'DuckLake' are supported.
+Content-addressed durable execution and shared caching for R and 'targets' pipelines. Computes each R expression once per normalized key across processes, projects, and hosts using either a lightweight 'DuckDB' control plane served over 'NNG' ('ducknng') or a serverless object store (local directory or 'S3'-compatible bucket via conditional PUT and monotonic epoch fencing). Supports ordered multi-step checkpointing (for both R values and file bundles), replay-mismatch detection, non-blocking durable timers and signals, async run handles, native 'data.table' and model-object serialization, two-tier LRU/TTL garbage collection, and credential-free 'targets' integration.
 }
 \seealso{
 Useful links:

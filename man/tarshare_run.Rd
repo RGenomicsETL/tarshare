@@ -2,52 +2,67 @@
 % Please edit documentation in R/run.R
 \name{tarshare_run}
 \alias{tarshare_run}
-\title{Run a command once per key across processes}
+\title{Run a durable, content-addressed R computation}
 \usage{
 tarshare_run(
-  command,
-  store,
-  format = "rds",
-  context = list(),
-  seed = 0L,
-  packages = character(),
-  owner = tarshare_owner(),
-  localize = FALSE
+  expr,
+  store = NULL,
+  inputs = NULL,
+  format = c("rds", "file"),
+  owner = NULL,
+  seed = NULL,
+  context = NULL,
+  profile = c("portable", "strict"),
+  key = NULL,
+  timeout = Inf,
+  poll = 0.05,
+  parent = NULL,
+  env = parent.frame()
 )
 }
 \arguments{
-\item{command}{Expression to run.}
+\item{expr}{R expression to compute (captured unevaluated).}
 
-\item{store}{A \code{\link[=tarshare_connect]{tarshare_connect()}} description.}
+\item{store}{A \code{\link[=tarshare_connect]{tarshare_connect()}} store handle, \code{\link[=tarshare_serve]{tarshare_serve()}} object,
+URL/path, or \code{NULL} to use \code{\link[=tarshare_default_store]{tarshare_default_store()}}.}
 
-\item{format}{\code{"rds"} for an R value, or \code{"file"} for files written under
-\code{\link[=tarshare_path]{tarshare_path()}} and returned as paths.}
+\item{inputs}{Optional named list of explicit input values bound into the
+evaluation scope (NSE-safe; alpha-normalized under \code{profile = "portable"}).}
 
-\item{context}{A \code{\link[=tarshare_context]{tarshare_context()}} snapshot that belongs in the key.}
+\item{format}{Result format: \code{"rds"} (default) or \code{"file"}.}
 
-\item{seed}{Integer seed which belongs in the key.}
+\item{owner}{Retention owner string; defaults to \code{store$owner}.}
 
-\item{packages}{Packages whose identities belong in the key in addition to
-those the command refers to.}
+\item{seed}{Optional integer RNG seed; \code{NULL} derives a deterministic seed
+from the key.}
 
-\item{owner}{Owner which retains the result; see \code{\link[=tarshare_retain]{tarshare_retain()}}.}
+\item{context}{Optional \code{\link[=tarshare_context]{tarshare_context()}} object.}
 
-\item{localize}{For \code{"file"}, copy delivered files out of the mirror.}
+\item{profile}{Key profile: \code{"portable"} (default) or \code{"strict"}.}
+
+\item{key}{Optional explicit key string overriding content-hash derivation.}
+
+\item{timeout}{Maximum seconds to wait for a busy/suspended run (default \code{Inf}).}
+
+\item{poll}{Polling interval in seconds while waiting (default \code{0.05}).}
+
+\item{parent}{Optional parent run key (defaults to active run key when nested).}
+
+\item{env}{Evaluation environment for free variables (default \code{parent.frame()}).}
 }
 \value{
-The value, or for \code{"file"} the delivered paths.
+The R value (\code{format = "rds"}) or character vector of materialized
+mirror paths (\code{format = "file"}).
 }
 \description{
-Computes the key of \code{command}: its code, the values and helper functions it
-refers to, package identities, the declared \code{context}, the \code{format} and
-the \code{seed}. A published result for the key is delivered without running
-anything. Otherwise this process takes the lease on the key, runs the
-command and publishes the result; other processes asking for the same key
-wait and then read it. The lease belongs to this process's store
-connection: if the process dies, the server releases the lease and another
-process takes over, replaying any \code{\link[=tarshare_step]{tarshare_step()}} already recorded.
+Computes \code{expr} at most once per content key across processes and hosts. If a
+published result already exists in \code{store}, returns it without re-running
+\code{expr}. Otherwise claims a single-flight lease with a monotonic fencing epoch,
+replays any completed \code{\link[=tarshare_step]{tarshare_step()}} checkpoints, evaluates remaining
+code under a deterministic RNG seed, uploads the result, and publishes it.
 }
 \details{
-The command runs with the random seed derived from \code{seed}; the caller's
-random number state is restored afterwards.
+If \code{expr} suspends via \code{\link[=tarshare_sleep]{tarshare_sleep()}} or \code{\link[=tarshare_wait_signal]{tarshare_wait_signal()}},
+\code{tarshare_run()} releases its lease while waiting and resumes once woken
+(until completion, cancellation, or \code{timeout}).
 }

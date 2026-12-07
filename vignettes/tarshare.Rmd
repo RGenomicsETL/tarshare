@@ -1,233 +1,68 @@
 ---
-title: "Get started with tarshare"
+title: "Getting Started with tarshare"
 output: rmarkdown::html_vignette
 vignette: >
-  %\VignetteIndexEntry{Get started with tarshare}
+  %\VignetteIndexEntry{Getting Started with tarshare}
   %\VignetteEngine{knitr::rmarkdown}
   %\VignetteEncoding{UTF-8}
 ---
 
 ```{r, include = FALSE}
 knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
-root <- tempfile("tarshare-vignette-")
-dir.create(root)
-knitr::opts_knit$set(root.dir = root)
 ```
 
-tarshare lets independent `targets` pipelines reuse each other's results
-through one store. This vignette builds two small projects that have never
-seen each other, points them at the same store, and shows the second one
-skipping the work the first one did. It runs in a temporary directory.
+`tarshare` shares content-addressed R computations across processes, projects, and hosts. It runs identically over three backends:
 
-## A store
+1. A serverless local directory (`tarshare_connect("/shared/dir")`) with lock-free multi-process CAS.
+2. A serverless S3 bucket (`tarshare_connect("s3://bucket/prefix", obj_options = ...)`).
+3. A served DuckDB + `ducknng` control plane (`tarshare_serve()`) with connection-scoped leases and mutual TLS.
 
-`tarshare_connect()` describes a store. With `path`, the store is a DuckDB
-database in that directory, opened by the first R process that uses it. With
-`url`, it is a store served by `tarshare_serve()` to many processes and
-hosts; `vignette("operations")` covers that. The description is a plain value
-that pipelines pass to `tar_shared()`.
+## Shared computations
 
-```{r}
+```{r run}
+library(tarshare)
+
+store_dir <- tempfile("ts-vig-")
+st <- tarshare_connect(store_dir, owner = "getting-started")
+
+# First run computes and publishes; second run hits the cache even with renamed inputs
+v1 <- suppressMessages(tarshare_run(x * 10 + 2, store = st, inputs = list(x = 4)))
+v2 <- suppressMessages(tarshare_run(a * 10 + 2, store = st, inputs = list(a = 4)))
+c(v1 = v1, v2 = v2)
+
+# Models, formulas, and NSE expressions work natively
+df <- data.frame(x = 1:10, y = 2 * (1:10) + 5)
+fit <- suppressMessages(tarshare_run(lm(y ~ x, data = df), store = st, inputs = list(df = df)))
+coef(fit)
+
+tarshare_disconnect(st)
+unlink(store_dir, recursive = TRUE)
+```
+
+## Serving a store over NNG
+
+```{r serve}
+srv <- tarshare_serve(collect_every = Inf)
+client <- tarshare_connect(srv$url, owner = "team-a")
+
+suppressMessages(tarshare_run(sum(seq_len(n)), store = client, inputs = list(n = 100L)))
+
+tarshare_disconnect(client)
+tarshare_stop(srv)
+```
+
+## Integration with `targets`
+
+Register a session default store with `tarshare_use_store()` (or set `TARSHARE_URL` / `TARSHARE_STORE`), then wrap targets with `tar_shared()`. Transport URLs and credentials stay out of `_targets/meta/meta`, so switching between local, served, and S3 stores does not invalidate up-to-date targets.
+
+```r
 library(targets)
 library(tarshare)
 
-store <- tarshare_connect(path = "shared")
-```
+tarshare_use_store(tarshare_connect(Sys.getenv("TARSHARE_URL"), owner = "pipeline"))
 
-## Project A
-
-A `_targets.R` that uses tarshare looks like any other, except that the step
-worth sharing is declared with `tar_shared()` instead of `tar_target()`. It
-takes the same name and command, plus the store.
-
-```{r}
-dir.create("project-a")
-tar_script({
-  library(targets)
-  library(tarshare)
-
-  store <- tarshare_connect(path = "shared")
-
-  summarise_values <- function(x) {
-    cat("summarise_values() is running\n")
-    c(mean = mean(x), spread = stats::sd(x))
-  }
-
-  list(
-    tar_target(values, c(3, 5, 8, 13)),
-    tar_shared(summary, summarise_values(values), store)
-  )
-}, script = "project-a/_targets.R", ask = FALSE)
-```
-
-Run it in its own `targets` store. The store reports each lookup with a
-message of class `tarshare_event`; this handler prints its kind:
-
-```{r}
-log_events <- function(expr) {
-  withCallingHandlers(expr, tarshare_event = function(event) {
-    cat("tarshare: ", event$event, "\n", sep = "")
-    invokeRestart("muffleMessage")
-  })
-}
-log_events(tar_make(script = "project-a/_targets.R", store = "project-a/_targets",
-                    reporter = "silent", callr_function = NULL))
-```
-
-Nothing in the store matched, so the command ran, printed its own line, and
-the result was published.
-
-```{r}
-tar_read(summary, store = "project-a/_targets")
-```
-
-## Project B
-
-Project B is a different pipeline in a different directory with its own
-`targets` store. It calls the target `summary_stats`, but the computation is
-the same: the same helper applied to the same values.
-
-```{r}
-dir.create("project-b")
-tar_script({
-  library(targets)
-  library(tarshare)
-
-  store <- tarshare_connect(path = "shared")
-
-  summarise_values <- function(x) {
-    cat("summarise_values() is running\n")
-    c(mean = mean(x), spread = stats::sd(x))
-  }
-
-  list(
-    tar_target(values, c(3, 5, 8, 13)),
-    tar_shared(summary_stats, summarise_values(values), store)
-  )
-}, script = "project-b/_targets.R", ask = FALSE)
-
-log_events(tar_make(script = "project-b/_targets.R", store = "project-b/_targets",
-                    reporter = "silent", callr_function = NULL))
-tar_read(summary_stats, store = "project-b/_targets")
-```
-
-This time the lookup was a hit. The helper did not run, and project B's
-`targets` store holds the result that project A computed. Project B never
-read project A's metadata; the only thing they share is the store.
-
-## What happened
-
-`tar_shared()` is a target factory. It returns an ordinary target whose
-command is `tarshare_run(<your command>, store, ...)`. When `targets`
-dispatches that target it loads `values` as for any target, then evaluates
-the wrapper, which:
-
-1. computes a key from the command's code, the values and functions it refers
-   to, the packages involved, the declared context and the seed;
-2. claims the key in the store: a published result is delivered, a key
-   another process is computing is waited for, and otherwise this process
-   takes the lease;
-3. under the lease, evaluates the command and publishes the result.
-
-`targets` then keeps the value in its own store as it would without
-tarshare. The usual skipping still applies: run project B again and `targets`
-does not dispatch the target, so tarshare is not asked.
-
-```{r}
-log_events(tar_make(script = "project-b/_targets.R", store = "project-b/_targets",
-                    reporter = "silent", callr_function = NULL))
-```
-
-## The same store from a plain R session
-
-`tarshare_run()` is the function underneath `tar_shared()`, and a script can
-call it with the same store:
-
-```{r}
-numbers <- c(3, 5, 8, 13)
-summarise_values <- function(x) {
-  cat("summarise_values() is running\n")
-  c(mean = mean(x), spread = stats::sd(x))
-}
-log_events(tarshare_run(summarise_values(numbers), store))
-log_events(tarshare_run(summarise_values(numbers), store))
-```
-
-A `tar_shared()` target also puts its declared `context` in its key, so a
-plain `tarshare_run()` call and a pipeline target do not share results even
-when their code is identical. Sharing happens between pipelines, or between
-scripts that call `tarshare_run()` the same way.
-
-## When the code changes
-
-Change the helper in project B so that it also reports the median. `targets`
-sees that a dependency of `summary_stats` changed and dispatches it; the key
-changes with the code, so tarshare computes:
-
-```{r}
-tar_script({
-  library(targets)
-  library(tarshare)
-
-  store <- tarshare_connect(path = "shared")
-
-  summarise_values <- function(x) {
-    cat("summarise_values() is running\n")
-    c(mean = mean(x), median = stats::median(x), spread = stats::sd(x))
-  }
-
-  list(
-    tar_target(values, c(3, 5, 8, 13)),
-    tar_shared(summary_stats, summarise_values(values), store)
-  )
-}, script = "project-b/_targets.R", ask = FALSE)
-log_events(tar_make(script = "project-b/_targets.R", store = "project-b/_targets",
-                    reporter = "silent", callr_function = NULL))
-```
-
-Nothing is overwritten. Put the original helper back and the run is a hit,
-because the earlier result is still in the store:
-
-```{r}
-tar_script({
-  library(targets)
-  library(tarshare)
-
-  store <- tarshare_connect(path = "shared")
-
-  summarise_values <- function(x) {
-    cat("summarise_values() is running\n")
-    c(mean = mean(x), spread = stats::sd(x))
-  }
-
-  list(
-    tar_target(values, c(3, 5, 8, 13)),
-    tar_shared(summary_stats, summarise_values(values), store)
-  )
-}, script = "project-b/_targets.R", ask = FALSE)
-log_events(tar_make(script = "project-b/_targets.R", store = "project-b/_targets",
-                    reporter = "silent", callr_function = NULL))
-```
-
-Each result is pinned by the `targets` stores that used it and stays until
-every one releases it; `vignette("operations")` explains retention and
-collection.
-
-```{r}
-nrow(tarshare_references(store))
-```
-
-## Where next
-
-- `vignette("identity")` explains what goes into the key, why an undeclared
-  option or file can produce a stale hit, and how `context`,
-  `branch_context` and `tarshare_file()` fix that.
-- `vignette("files")` covers results that are files rather than R values.
-- `vignette("durable")` covers durable steps, crash recovery and task calls.
-- `vignette("use-cases")` works through four small applications.
-- `vignette("operations")` covers serving a store, TLS, DuckLake objects,
-  retention and collection.
-
-```{r, include = FALSE}
-tarshare_disconnect(store)
+list(
+  tar_shared(counts, load_counts(raw_file)),
+  tar_shared(model, fit_model(counts))
+)
 ```

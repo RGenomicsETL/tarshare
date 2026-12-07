@@ -1,32 +1,9 @@
-# tarshare (development version)
+# tarshare 0.2.0
 
-* The store is a DuckDB database served over NNG by the ducknng extension.
-  `tarshare_serve()` serves it on `tcp://`, `tls+tcp://`, `ipc://` or
-  `inproc://`, with optional mutual TLS (`tls$ca`) and verified peer
-  allowlists (`tls$peers`). `tarshare_connect()` describes it for clients,
-  with `url` for a served store or `path` for a store opened by one process.
-  Each protocol verb is a SQL method in the server database. Content objects
-  can live in a DuckLake on a directory or an object store (`tarshare_lake()`).
-* A lease on a key belongs to the client connection that took it and ends
-  when the connection closes; a holder busy in a long command keeps it
-  without heartbeats.
-* `tarshare_step()` records the value of one stage of a command. A process
-  that takes over a key after a crash reads recorded steps and runs only the
-  rest.
-* `tarshare_spawn()`, `tarshare_worker()`, `tarshare_await()`,
-  `tarshare_calls()` and `tarshare_cancel()` run a queue of task calls with
-  a bounded number of attempts.
-* `tarshare_collect()` collects unpinned results and unreferenced objects;
-  the server also collects on a timer. `tarshare_retain()` adds pins.
-* Functions are named `tarshare_*`; `tar_shared()` and `tar_shared_raw()`
-  take a `store`. Errors carry `tarshare_*` condition classes.
-* Every key has a new value once.
-
-# tarshare 0.1.0
-
-Initial public release: cross-store computation reuse for `targets`, explicit
-execution context, content-addressed results and file bundles, public CAS
-integration, retained-owner garbage collection and tinytest coverage.
-
-Four vignettes (get started, computation identity, file outputs and inputs,
-operating a cache) and a pkgdown site at <https://rgenomicsetl.github.io/tarshare/>.
+* Unified content-addressed durable execution and shared caching across three uniform backends: served DuckDB + `ducknng` control plane (`tarshare_serve()`), serverless lock-free local directory object store (`tarshare_connect(dir)`), and serverless S3-compatible object store (`tarshare_connect("s3://bucket/prefix", obj_options = ...)` via SigV4 conditional PUT and monotonic epoch fencing).
+* Inline storage for small payloads (`<= 256 KiB`) with streaming 64-bit CAS artifact storage (`TSAR0002` file bundles and `ducknng_obj_*` direct or NNG-relayed transfers).
+* Ordered multi-step durable checkpointing (`tarshare_step()` supporting both `"rds"` and `"file"` formats, `tarshare_step_retrying()`, replay-mismatch detection), non-blocking timers (`tarshare_sleep()`), durable named signals (`tarshare_wait_signal()` / `tarshare_signal()`), async run handles (`tarshare_start()`, `tarshare_dispatch()`, `tarshare_await()`, `tarshare_all()`, `tarshare_race()`), and cascading parent/child cancellation (`tarshare_cancel()`).
+* Native handling of `data.table`, `formula`/`lm`/`glm`/`ggplot`, NSE-safe explicit `inputs`, and `profile = c("portable", "strict")` keys with portable alpha-normalization.
+* Two-tier non-quiescent GC (`tarshare_sync_pins()`, `tarshare_sync_targets()`, `tarshare_collect()` with LRU/TTL and physical `ducknng_obj_delete()`, plus `tarshare_mirror_prune()`) protected by connection-scoped read/upload holds.
+* Credential-free `targets` integration (`tar_shared()`, `tar_shared_raw()`, `tarshare_use_store()`, `tarshare_repository()`).
+* Formal TLA+ specification (`design/spec/TarshareV2.tla`) verified with TLC across 12 safety invariants, liveness, and 8 seeded-bug mutants.

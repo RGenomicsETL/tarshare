@@ -1,233 +1,58 @@
 ---
-title: "Operating a store"
+title: "Operations, Security, and Garbage Collection"
 output: rmarkdown::html_vignette
 vignette: >
-  %\VignetteIndexEntry{Operating a store}
+  %\VignetteIndexEntry{Operations, Security, and Garbage Collection}
   %\VignetteEngine{knitr::rmarkdown}
   %\VignetteEncoding{UTF-8}
 ---
 
 ```{r, include = FALSE}
 knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
-root <- tempfile("tarshare-operations-")
-dir.create(root)
-knitr::opts_knit$set(root.dir = root)
 ```
 
-This guide is for whoever runs a tarshare store: serving it, securing it,
-where its data lives, how results are retained and collected, and how to
-inspect it.
+## Mutual TLS and peer allowlists
 
-## Serving and connecting
+When serving a store off loopback, `tarshare_serve()` requires `tls+tcp://` with `tls$cert_key`. Adding `tls$ca` enables mutual TLS (`auth_mode = 2`), and `tls$peers` restricts access to specific verified certificate identities:
 
-`tarshare_serve()` opens the store database in a directory and listens for
-clients. The server runs on threads that the 'ducknng' extension owns, so the
-call returns and the R session stays usable; a production server is usually
-a dedicated process, `Rscript -e 'tarshare::tarshare_serve("/srv/tarshare",
-"tls+tcp://0.0.0.0:7400", tls = ..., wait = TRUE)'`.
+```r
+srv <- tarshare_serve(
+  path = "/srv/tarshare",
+  url = "tls+tcp://0.0.0.0:9443",
+  obj_root = "s3://team-bucket/tarshare-blobs",
+  obj_options = list(region = "us-east-1", access_key = "...", secret_key = "..."),
+  tls = list(
+    cert_key = "/etc/tarshare/server.pem",
+    ca = "/etc/tarshare/ca.crt",
+    peers = c("tls:cn:ci-runner", "tls:cn:hpc-worker")
+  )
+)
+```
 
-```{r}
+## Two-tier garbage collection
+
+Retention pins protect active pipeline results; unpinned runs act as a bounded LRU/TTL warm cache. `tarshare_collect()` evicts expired/over-budget unpinned runs and physically deletes unreferenced CAS blobs (`ducknng_obj_delete()`) while honoring active connection-scoped read and upload holds.
+
+```{r gc}
 library(tarshare)
-server <- tarshare_serve("store")
-startsWith(server$url, "tcp://127.0.0.1:")
-```
 
-Port `0` asks for a free port, here on the loopback interface, and the result
-carries the real URL. Clients describe the store with `tarshare_connect()`
-and a mirror directory, where results arrive:
+tmp <- tempfile("ts-ops-")
+st <- tarshare_connect(tmp, owner = "prod")
 
-```{r}
-store <- tarshare_connect(url = server$url, mirror = "mirror")
-tarshare_run(sum(1:10), store)
-```
+big1 <- rep(1.0, 45000)
+big2 <- rep(2.0, 45000)
+k1 <- tarshare_key(big1 + 0, inputs = list(big1 = big1))
+k2 <- tarshare_key(big2 + 0, inputs = list(big2 = big2))
 
-The description is a plain value. Each process that uses it opens its own
-connection, so it can be sent to `targets` workers or `callr` processes.
+invisible(suppressMessages(tarshare_run(big1 + 0, store = st, inputs = list(big1 = big1), owner = "prod", key = k1)))
+invisible(suppressMessages(tarshare_run(big2 + 0, store = st, inputs = list(big2 = big2), owner = "prod", key = k2)))
 
-`tarshare_connect(path = )` with no URL starts a private server inside the
-calling process on an `inproc://` URL. It speaks the same protocol, but the
-DuckDB file is locked by that one process. To promote such a store, serve
-the same directory and give clients its URL; nothing else changes.
+# Atomically replace prod's pins with only k1, leaving k2 unpinned
+tarshare_sync_pins(st, c(k1), owner = "prod")
 
-## Transport security
+# Reclaim unpinned runs and physically delete unreferenced blobs
+tarshare_collect(st, max_bytes = 0)
 
-A `tcp://` URL is refused off the loopback interface unless
-`insecure = TRUE`. Across a network, serve on `tls+tcp://` with a PEM file
-that holds the server certificate and its private key, and give clients the
-certificate of the authority that signed it. Pass `ca` on the server to
-require mutual TLS from every client, and optionally `peers` to allow only
-named verified certificate identities (`tls:san:<value>` or `tls:cn:<name>`):
-
-```r
-server <- tarshare_serve(
-  "/srv/tarshare", url = "tls+tcp://0.0.0.0:7400",
-  tls = list(
-    cert_key = "/etc/tarshare/server-cert-key.pem",
-    ca = "/etc/tarshare/ca.pem",
-    peers = c("tls:cn:worker-1", "tls:cn:worker-2")
-  )
-)
-store <- tarshare_connect(
-  url = "tls+tcp://store.example.org:7400",
-  tls = list(
-    ca = "/etc/tarshare/ca.pem",
-    cert_key = "/etc/tarshare/worker-1-cert-key.pem"
-  )
-)
-```
-
-Clients refuse a server whose certificate their authority did not sign, and a
-mutual-TLS server rejects clients without an admitted certificate during the
-TLS handshake. Any admitted writer can publish R values that readers
-deserialize, so grant certificates only to trusted clients.
-
-## Where state lives
-
-The store database, `tarshare.duckdb` in the store directory, holds:
-
-- `results`: one row per published key, naming its content object;
-- `pins`: one row per owner and key that keeps a result alive;
-- `steps`: recorded step values of keys not yet published;
-- `calls`: task calls with their handler, input, state and attempts;
-- `objects`: content objects in chunks of at most 8 MiB, addressed by a
-  hash of their content.
-
-Leases, uploads in progress and the objects a client is about to publish
-belong to client connections. They are kept in the database only while the
-connection is open and are cleared when the server starts.
-
-Results with equal bytes share one object:
-
-```{r}
-tarshare_run(2 * 3, store)
-tarshare_run(6, store)
-refs <- tarshare_references(store)
-c(keys = length(unique(refs$key)), objects = length(unique(refs$object)))
-```
-
-### Objects in a DuckLake
-
-For large results, keep the objects in a DuckLake while the index stays in
-the store database. The data path can be a directory or an object store;
-`setup` runs SQL first, such as creating the secret for a bucket:
-
-```r
-lake <- tarshare_lake(
-  data_path = "s3://genomics-cache/tarshare/",
-  catalog = "/srv/tarshare/objects.ducklake",
-  setup = c(
-    "INSTALL httpfs", "LOAD httpfs",
-    "CREATE SECRET (TYPE s3, PROVIDER credential_chain)"
-  )
-)
-server <- tarshare_serve("/srv/tarshare", objects = lake, ...)
-```
-
-Every object row goes to a Parquet data file, and the object is committed to
-the lake before the index names it.
-
-## Restart
-
-Results, pins, steps and calls survive a restart; leases do not. A client
-that was computing a key loses its connection and with it its lease; the
-next client to ask for the key takes it and replays the recorded steps.
-
-```{r}
-tarshare_disconnect(store)
-tarshare_stop(server)
-
-server <- tarshare_serve("store")
-store <- tarshare_connect(url = server$url, mirror = "mirror")
-withCallingHandlers(
-  tarshare_run(sum(1:10), store),
-  tarshare_event = function(event) {
-    cat("tarshare: ", event$event, "\n", sep = "")
-    invokeRestart("muffleMessage")
-  }
-)
-```
-
-## Retention and collection
-
-Every published result is pinned by the owners that used it. In a pipeline
-the owner is the `targets` store; in a plain session it is the working
-directory; `tarshare_run(owner = )` names any other identity.
-
-```{r}
-tarshare_run(sum(1:10), store, owner = "project-a")
-tarshare_run(sum(1:10), store, owner = "project-b")
-refs <- tarshare_references(store)
-projects <- refs[startsWith(refs$owner, "project-"), ]
-projects$owner
-length(unique(projects$key))
-```
-
-Collection deletes results with no pin, then objects that no result, step,
-queued call or open connection refers to. The server collects on a timer,
-`collect_every` seconds apart; `tarshare_collect()` collects now. A collection
-never removes an object a client is downloading under a pin.
-
-```{r}
-tarshare_release(store, owner = "project-a")
-tarshare_collect(store)
-refs <- tarshare_references(store)
-refs$owner[startsWith(refs$owner, "project-")]
-```
-
-`tarshare_retain()` adds pins for an owner, for example a reviewer who must
-keep a result after the projects that made it have moved on, and
-`tarshare_release(keys = )` drops some of an owner's pins.
-
-## The store as a targets repository
-
-`tarshare_repository()` gives ordinary targets a
-[`tar_repository_cas()`](https://docs.ropensci.org/targets/reference/tar_repository_cas.html)
-repository in the store, pinned by the `targets` store like shared results:
-
-```{r}
-library(targets)
-tar_script({
-  library(targets)
-  library(tarshare)
-  store <- tarshare_connect(url = Sys.getenv("TARSHARE_URL"), mirror = "mirror")
-  tar_option_set(repository = tarshare_repository(store))
-  list(
-    tar_target(values, c(3, 5, 8, 13)),
-    tar_target(total, sum(values))
-  )
-}, ask = FALSE)
-Sys.setenv(TARSHARE_URL = server$url)
-tar_make(reporter = "silent", callr_function = NULL)
-```
-
-`targets` asks for confirmation before it reads a store whose repository
-runs custom code. Set `TAR_ASK` to `"false"` for stores you trust:
-
-```{r}
-Sys.setenv(TAR_ASK = "false")
-tar_read(total)
-```
-
-`tar_shared(..., repository = )` composes with any public CAS repository. A
-file result is copied out of the mirror first, because a repository may move
-what it is given.
-
-## Inspecting calls
-
-`tarshare_calls()` lists task calls with their state and attempts; see
-`vignette("durable")`. The store database is a DuckDB file, so the tables
-above can also be read with SQL from the server process,
-`DBI::dbGetQuery(server$con, "SELECT * FROM results")`.
-
-```{r}
-key <- tarshare_spawn(store, "triple", 5)
-tarshare_worker(store, list(triple = function(x) 3 * x), idle = 0)
-tarshare_calls(store)[c("name", "state", "attempts")]
-```
-
-```{r, include = FALSE}
-tar_option_reset()
-tarshare_disconnect(store)
-tarshare_stop(server)
-Sys.unsetenv(c("TARSHARE_URL", "TAR_ASK"))
+tarshare_disconnect(st)
+unlink(tmp, recursive = TRUE)
 ```

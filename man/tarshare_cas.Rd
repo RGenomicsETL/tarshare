@@ -6,30 +6,27 @@
 \alias{tarshare_cas_download}
 \alias{tarshare_cas_exists}
 \alias{tarshare_cas_list}
-\title{Content repository callbacks}
+\title{Low-level CAS transfer helpers for \code{\link[=tarshare_repository]{tarshare_repository()}}}
 \usage{
-tarshare_cas_upload(key, path, store)
+tarshare_cas_upload(key, path, store = tarshare_default_store())
 
-tarshare_cas_download(key, path, store)
+tarshare_cas_download(key, path, store = tarshare_default_store())
 
-tarshare_cas_exists(key, store)
+tarshare_cas_exists(key, store = tarshare_default_store())
 
-tarshare_cas_list(keys, store)
+tarshare_cas_list(keys, store = tarshare_default_store())
 }
 \arguments{
-\item{key}{\code{targets} content key.}
+\item{key, keys}{Character CAS key(s).}
 
-\item{path}{File to upload, or download destination.}
+\item{path}{Local file path to upload from or download to.}
 
-\item{store}{A \code{\link[=tarshare_connect]{tarshare_connect()}} description.}
-
-\item{keys}{Keys to check.}
+\item{store}{A \code{tarshare_store} handle (defaults to \code{\link[=tarshare_default_store]{tarshare_default_store()}}).}
 }
 \value{
-\code{tarshare_cas_exists()} and \code{tarshare_cas_list()} return what
-\code{\link[targets:tar_repository_cas]{targets::tar_repository_cas()}} expects; the others \code{NULL}, invisibly.
+Transfer result (\code{NULL}, destination \code{path}, logical, or matching keys).
 }
 \description{
-Called by the repository from \code{\link[=tarshare_repository]{tarshare_repository()}}; not for direct use.
+Low-level CAS transfer helpers for \code{\link[=tarshare_repository]{tarshare_repository()}}
 }
 \keyword{internal}

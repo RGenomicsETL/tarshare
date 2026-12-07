@@ -1,219 +1,54 @@
 ---
-title: "File outputs and inputs"
+title: "Files and Streaming Bundles"
 output: rmarkdown::html_vignette
 vignette: >
-  %\VignetteIndexEntry{File outputs and inputs}
+  %\VignetteIndexEntry{Files and Streaming Bundles}
   %\VignetteEngine{knitr::rmarkdown}
   %\VignetteEncoding{UTF-8}
 ---
 
 ```{r, include = FALSE}
 knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
-root <- tempfile("tarshare-files-")
-dir.create(root)
-knitr::opts_knit$set(root.dir = root)
 ```
 
-Many expensive steps produce files rather than R values: alignments, index
-files, model checkpoints, rendered reports. This vignette shows how a shared
-computation writes files, how they come back on a hit, and how to identify
-input files by their contents.
+`tarshare` identifies input files by streaming SHA-256 (`tarshare_file()`) and stores `format = "file"` outputs as 64-bit streaming `TSAR0002` bundles in the content-addressed object store.
 
-```{r}
-library(targets)
+## Content-addressed file inputs
+
+Two files with identical bytes produce the same key regardless of their absolute paths:
+
+```{r files}
 library(tarshare)
 
-store <- tarshare_connect(path = "shared")
-```
+tmp <- tempfile("ts-files-")
+dir.create(tmp)
+f1 <- file.path(tmp, "sample_a.txt")
+f2 <- file.path(tmp, "sample_b.txt")
+writeLines(c("geneA\t10", "geneB\t25"), f1)
+writeLines(c("geneA\t10", "geneB\t25"), f2)
 
-## Writing files
-
-Use `format = "file"` and write every output below `tarshare_path()`. Inside a
-file computation, `tarshare_path("name")` returns a path in a private staging
-directory and creates any parent directories. Return the paths you want back,
-or `tarshare_path()` for the whole directory:
-
-```{r}
-measurements <- c(3, 5, 8, 13)
-paths <- tarshare_run({
-  cat("computing\n")
-  summary <- c(n = length(measurements), mean = mean(measurements))
-  saveRDS(summary, tarshare_path("summary.rds"))
-  writeLines(format(summary), tarshare_path("summary.txt"))
-  writeLines("summary.rds summary.txt", tarshare_path("MANIFEST"))
-  c(rds = tarshare_path("summary.rds"), text = tarshare_path("summary.txt"))
-}, store, format = "file")
-basename(paths)
-readRDS(paths[["rds"]])
-```
-
-The returned paths point into the store mirror, not into staging. The whole staging
-directory was stored, so the manifest travelled with the two files you asked
-for even though it was not returned:
-
-```{r}
-list.files(dirname(paths[["rds"]]))
-```
-
-A hit returns the same paths without running the command:
-
-```{r}
-paths_again <- tarshare_run({
-  cat("computing\n")
-  summary <- c(n = length(measurements), mean = mean(measurements))
-  saveRDS(summary, tarshare_path("summary.rds"))
-  writeLines(format(summary), tarshare_path("summary.txt"))
-  writeLines("summary.rds summary.txt", tarshare_path("MANIFEST"))
-  c(rds = tarshare_path("summary.rds"), text = tarshare_path("summary.txt"))
-}, store, format = "file")
-identical(paths, paths_again)
-```
-
-## The files belong to the mirror
-
-Delivered files are immutable by contract: downstream steps read them and
-write their own outputs elsewhere. tarshare does not change file permissions
-to enforce this, but with the default `verify = TRUE` of `tarshare_connect()`
-every lookup re-hashes the mirrored bundle. A bundle that no longer matches
-its record is downloaded again from the store, whose copy is checked against
-its content hash; the command does not run again:
-
-```{r}
-writeLines("edited in place", paths[["text"]])
-paths <- tarshare_run({
-  cat("computing\n")
-  summary <- c(n = length(measurements), mean = mean(measurements))
-  saveRDS(summary, tarshare_path("summary.rds"))
-  writeLines(format(summary), tarshare_path("summary.txt"))
-  writeLines("summary.rds summary.txt", tarshare_path("MANIFEST"))
-  c(rds = tarshare_path("summary.rds"), text = tarshare_path("summary.txt"))
-}, store, format = "file")
-readLines(paths[["text"]])
-```
-
-Turn verification off only when something else guarantees immutability, such
-as a read-only mirror. Download integrity and bundle completeness
-are checked either way.
-
-Outputs must be created inside staging. A path from anywhere else is
-rejected before anything is published:
-
-```{r}
-tryCatch(
-  tarshare_run({
-    elsewhere <- tempfile()
-    writeLines("x", elsewhere)
-    elsewhere
-  }, store, format = "file"),
-  error = conditionMessage
+identical(
+  tarshare_key(readLines(inp), inputs = list(inp = tarshare_file(f1))),
+  tarshare_key(readLines(inp), inputs = list(inp = tarshare_file(f2)))
 )
 ```
 
-Symbolic links inside the bundle are rejected too, and tarshare never
-rewrites file contents, so avoid writing the staging path into a file.
+## Producing and materializing `format = "file"` results
 
-## Values that are not self-contained
+```{r bundle}
+st <- tarshare_connect(file.path(tmp, "store"), mirror = file.path(tmp, "mirror"), owner = "files")
 
-The default `format = "rds"` is for values that can be serialised and read
-back on their own. Live resources are refused:
+out_paths <- suppressMessages(tarshare_run({
+  out <- tempfile("upper-", fileext = ".txt")
+  writeLines(toupper(readLines(inp)), out)
+  out
+}, store = st, inputs = list(inp = tarshare_file(f1)), format = "file"))
 
-```{r}
-tryCatch(tarshare_run(new.env(), store), error = conditionMessage)
-```
+readLines(out_paths)
 
-An R object that merely contains a path does not preserve the file behind the
-path. Write such files through `format = "file"` instead.
+# Client mirrors can be pruned to a byte budget by LRU access time
+tarshare_mirror_prune(st, max_bytes = 0)
 
-## File targets in a pipeline
-
-In a pipeline, a `format = "file"` shared target behaves like a targets file
-target: its value is the vector of mirror paths, and downstream targets use
-them like any other file. The pipeline below writes a table and counts its
-rows:
-
-```{r}
-tar_script({
-  library(targets)
-  library(tarshare)
-  store <- tarshare_connect(path = "shared")
-  list(
-    tar_target(values, c(3, 5, 8, 13)),
-    tar_shared(values_table, {
-      path <- tarshare_path("values.csv")
-      utils::write.csv(data.frame(value = values), path, row.names = FALSE)
-      path
-    }, store, format = "file"),
-    tar_target(n_rows, nrow(utils::read.csv(values_table)))
-  )
-}, ask = FALSE)
-tar_make(store = "store-1", reporter = "silent", callr_function = NULL)
-tar_read(n_rows, store = "store-1")
-```
-
-A second `targets` store gets the table from the shared store. The cheap downstream target
-still runs, because it is an ordinary target in a fresh store:
-
-```{r}
-tar_make(store = "store-2", reporter = "silent", callr_function = NULL)
-identical(tar_read(values_table, store = "store-1"), tar_read(values_table, store = "store-2"))
-```
-
-Because the shared target has `format = "file"`, targets watches the
-mirrored files and skips the target while they are unchanged. Downstream
-`tar_shared()` computations canonicalize mirrored file paths by object ID, so
-projects with different mirror directories compute the same downstream key.
-When workers of a single pipeline do not share a mirror filesystem, set
-`repository = tarshare_repository(store)` (or another remote `targets`
-repository) and return the bundle directory or every sidecar so `targets`
-transfers the files between workers.
-
-## Identifying input files
-
-A plain character path is an ordinary value: the key records the string, not
-the file. `tarshare_file()` replaces it with a descriptor that carries a content
-hash per path and still works as a path. See `vignette("identity")` for why
-this matters.
-
-```{r}
-sample_a <- "sample-a.txt"
-sample_b <- "sample-b.txt"
-writeLines(c("3", "5"), sample_a)
-writeLines(c("8", "13"), sample_b)
-inputs <- tarshare_file(c(a = sample_a, b = sample_b))
-class(inputs)
-basename(inputs)
-nchar(attr(inputs, "tarshare_id"))
-```
-
-Descriptors keep names, order and ids together under subsetting and
-concatenation, so a pipeline can pass them around as it would any paths:
-
-```{r}
-reordered <- c(inputs["b"], inputs["a"])
-basename(reordered)
-identical(attr(reordered, "tarshare_id"), rev(attr(inputs, "tarshare_id")))
-```
-
-Replacement is refused: rebuild the descriptor with `tarshare_file()` when a path
-changes. `as.character()` drops the ids and gives back ordinary paths.
-
-Hashing a large file on every graph construction is wasteful when an
-immutable identity already exists, such as a hash from a sample sheet or an
-object version. Pass it as `id` and the file is not read:
-
-```{r}
-registered <- tarshare_file(sample_a, id = "sha256:established-upstream")
-attr(registered, "tarshare_id")
-```
-
-Supplying an id is an assertion that the id describes the bytes used.
-tarshare does not check it. Directories cannot be hashed automatically and always
-need an explicit id.
-
-Use content identity only when the result does not depend on the file's name
-or location. If a name carries meaning, such as a sample label, declare it in
-`context` as well.
-
-```{r, include = FALSE}
-tarshare_disconnect(store)
+tarshare_disconnect(st)
+unlink(tmp, recursive = TRUE)
 ```

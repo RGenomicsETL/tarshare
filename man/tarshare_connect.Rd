@@ -2,59 +2,67 @@
 % Please edit documentation in R/client.R
 \name{tarshare_connect}
 \alias{tarshare_connect}
-\title{Connect to a tarshare store}
+\title{Connect to a tarshare v2 store}
 \usage{
 tarshare_connect(
-  url = NULL,
-  path = NULL,
+  target,
   mirror = NULL,
+  owner = NULL,
   tls = NULL,
-  insecure = FALSE,
-  objects = NULL,
-  timeout = 60,
-  poll = 0.05,
-  verify = TRUE
+  obj_options = NULL,
+  timeout = 30,
+  lease_ttl = 60,
+  inline_max_bytes = TARSHARE_INLINE_MAX,
+  mirror_max_bytes = Inf
 )
 }
 \arguments{
-\item{url}{Store URL from \code{\link[=tarshare_serve]{tarshare_serve()}}.}
+\item{target}{Store URL, \verb{s3://bucket/prefix} URI, local directory path, or
+a \code{tarshare_server} object returned by \code{\link[=tarshare_serve]{tarshare_serve()}}.}
 
-\item{path}{Store directory for a store private to this process.}
+\item{mirror}{Local directory where downloaded \code{format = "file"} results and
+cached artifacts are materialized. Defaults to a per-store cache under
+\code{tools::R_user_dir("tarshare", "cache")} (or \verb{<target>/mirror} for local
+directories).}
 
-\item{mirror}{Directory for downloaded objects. Defaults to \code{mirror} in
-\code{path}, or to a directory under \code{\link[tools:R_user_dir]{tools::R_user_dir()}} for a URL store.}
+\item{owner}{Default retention owner for this handle (see \code{\link[=tarshare_owner]{tarshare_owner()}}).
+\code{NULL} disables automatic pinning on reads/writes unless an explicit owner
+is passed per call.}
 
-\item{tls}{\code{NULL}, or a list with \code{ca}, the path to the PEM file of the
-certificate authority that signed the server certificate, and optionally
-\code{cert_key} (and \code{password}) for mutual TLS when the server requires a
-client certificate.}
+\item{tls}{Optional client TLS/mTLS list (\code{ca}, plus optional \code{cert_key} and
+\code{password} for mutual TLS) when connecting to \verb{tls+tcp://}.}
 
-\item{insecure}{Allow plain \verb{tcp://} to an address other than loopback.}
+\item{obj_options}{Optional named list of \code{ducknng_obj_register()} options
+(\code{endpoint}, \code{region}, \code{access_key}, \code{secret_key}, \code{session_token},
+\code{path_style}, \code{tls_config_id}) for \verb{s3://} stores or for direct client S3
+data-plane transfers against a server using an S3 blob root.}
 
-\item{objects}{For a path store, \code{NULL} or a \code{\link[=tarshare_lake]{tarshare_lake()}} description.}
+\item{timeout}{Request timeout in seconds (default \code{30}).}
 
-\item{timeout}{Seconds to wait for one store reply.}
+\item{lease_ttl}{Lease duration in seconds for serverless object-store
+backends (default \code{60}).}
 
-\item{poll}{Seconds between checks while another client computes a key.}
+\item{inline_max_bytes}{Maximum byte size stored inline in the control plane
+(default \code{262144L} = 256 KiB).}
 
-\item{verify}{Check mirrored file bundles against their recorded hashes
-before each use.}
+\item{mirror_max_bytes}{Maximum total bytes retained in the local client
+mirror before automatic LRU pruning (default \code{Inf}).}
 }
 \value{
-A \code{tarshare_store} description.
+A \code{tarshare_store} object.
 }
 \description{
-Describes a store for \code{\link[=tarshare_run]{tarshare_run()}}, \code{\link[=tar_shared]{tar_shared()}} and the task
-functions. The description is a plain value: each R process that uses it
-opens its own connection on first use, so it can travel to \code{targets}
-workers and \code{callr} subprocesses.
+Opens a client handle to a tarshare store. Three target forms are supported
+uniformly through the same API:
+\itemize{
+\item \strong{Served store (\verb{tcp://}, \verb{tls+tcp://}, \verb{ipc://}, \verb{inproc://}, or a
+\code{\link[=tarshare_serve]{tarshare_serve()}} object):} connects over NNG with persistent socket
+leases, mTLS, and direct object-store or streaming RPC artifact transfer.
+\item \strong{Serverless local directory path:} coordinates concurrently across
+multiple R processes with zero DuckDB file lock and zero server process
+using atomic POSIX \code{link()}/\code{rename()} CAS via \verb{ducknng_obj_*}.
+\item \strong{Serverless S3 object store (\verb{s3://bucket/prefix}):} coordinates directly
+over AWS S3, MinIO, Cloudflare R2, or GCS S3-interop using SigV4
+conditional PUT (\verb{If-None-Match: *} and \verb{If-Match: <etag>}) + epoch fencing.
 }
-\details{
-With \code{url}, the description names a store served by \code{\link[=tarshare_serve]{tarshare_serve()}}.
-With \code{path} and no \code{url}, the first use in a process starts a private
-server on an \verb{inproc://} URL over the store database in \code{path}. The
-protocol is the same; only one process can open a path store at a time.
-
-Results reach the process through a mirror directory: each object is
-downloaded once, checked against its content hash and unpacked there.
 }

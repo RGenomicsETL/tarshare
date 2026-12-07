@@ -2,63 +2,62 @@
 % Please edit documentation in R/server.R
 \name{tarshare_serve}
 \alias{tarshare_serve}
-\title{Serve a tarshare store}
+\title{Serve a tarshare v2 store over NNG}
 \usage{
 tarshare_serve(
   path = NULL,
   url = "tcp://127.0.0.1:0",
-  objects = NULL,
+  obj_root = NULL,
+  obj_options = NULL,
   tls = NULL,
   insecure = FALSE,
+  inline_max_bytes = TARSHARE_INLINE_MAX,
   collect_every = 3600,
   wait = FALSE
 )
 }
 \arguments{
-\item{path}{Directory for the store database, or \code{NULL} for a store held in
-memory that ends with the process.}
+\item{path}{Directory for the persistent DuckDB control plane and default
+local blob store, or \code{NULL} for an in-memory control plane with a temporary
+blob directory removed on \code{\link[=tarshare_stop]{tarshare_stop()}}.}
 
-\item{url}{Listen URL: \verb{tcp://}, \verb{tls+tcp://}, \verb{ipc://} or \verb{inproc://}. A
-\verb{tcp://} URL on a host other than the loopback interface requires \code{tls} or
-\code{insecure = TRUE}. Port \code{0} selects a free port; see the \code{url} field of the
-result.}
+\item{url}{Listen URL: \verb{tcp://}, \verb{tls+tcp://}, \verb{ipc://} or \verb{inproc://}.
+Non-loopback \verb{tcp://} requires \code{tls} or \code{insecure = TRUE}.}
 
-\item{objects}{\code{NULL} to keep content objects in the store database, or a
-\code{\link[=tarshare_lake]{tarshare_lake()}} description to keep them in a DuckLake.}
+\item{obj_root}{Optional object-store root URI for large blobs (a local
+directory path or \verb{s3://bucket/prefix}). Defaults to \verb{<path>/blobs}.}
 
-\item{tls}{\code{NULL}, or a list with \code{cert_key}, the path to one PEM file which
-holds the server certificate and its private key, and optionally \code{password}.
-Supply \code{ca} (a PEM file of trusted client certificate authorities) to
-require mutual TLS from every client, and optionally \code{peers} (a character
-vector of allowed verified peer identities such as \code{"tls:cn:worker"} or
-\code{"tls:san:worker.example.org"}) to restrict which signed certificates are
-admitted.}
+\item{obj_options}{Optional named list of \code{ducknng_obj_register()} options
+when \code{obj_root} is an \verb{s3://} URI (\code{endpoint}, \code{region}, \code{access_key},
+\code{secret_key}, \code{session_token}, \code{path_style}, \code{tls_config_id}).}
 
-\item{insecure}{Allow plain \verb{tcp://} on an address other than loopback.}
+\item{tls}{Optional TLS/mTLS configuration list: \code{cert_key} (PEM with server
+cert + key), optional \code{password}, optional \code{ca} (enables mutual TLS), and
+optional \code{peers} (character vector of allowed verified peer identities).}
 
-\item{collect_every}{Seconds between automatic collections; see
-\code{\link[=tarshare_collect]{tarshare_collect()}}.}
+\item{insecure}{Allow plain \verb{tcp://} off loopback.}
 
-\item{wait}{Block the R process while the server runs.}
+\item{inline_max_bytes}{Maximum byte size stored inline in the control plane
+(default \code{262144L} = 256 KiB).}
+
+\item{collect_every}{Seconds between automatic background GC sweeps, or
+\code{Inf} to disable periodic sweeps (default \code{3600}).}
+
+\item{wait}{Block the R process while serving (default \code{FALSE}).}
 }
 \value{
-A \code{tarshare_server} object with fields \code{url}, \code{path} and \code{objects}.
-Pass it to \code{\link[=tarshare_stop]{tarshare_stop()}} to stop the server.
+A \code{tarshare_server} object; pass to \code{\link[=tarshare_stop]{tarshare_stop()}} to shut down.
 }
 \description{
-Starts a store in this R process. The store is a DuckDB database with the
-'ducknng' extension: it holds the result index, the leases, the durable steps,
-the task calls and, unless \code{objects} names a DuckLake, the content objects.
-Each protocol verb is a SQL method registered with 'ducknng', so the
-server runs no R code for a request. Leases belong to the client connection
-that took them: when that connection closes, its leases, staged uploads and
-holds are deleted, and another client can take the key at once.
+Starts a store in this R process backed by a lightweight DuckDB control plane
+and a content-addressed object store (\verb{ducknng_obj_*}) for large artifacts
+and \code{format = "file"} bundles. Small results (\verb{<= inline_max_bytes}, default
+256 KiB) are stored inline in the control plane for single-round-trip hits.
 }
 \details{
-The server runs on threads owned by 'ducknng'; this function returns after
-the listener starts. Keep the R process alive while clients use the store,
-for example with \code{wait = TRUE} in a dedicated \code{Rscript}.
-}
-\seealso{
-\code{\link[=tarshare_connect]{tarshare_connect()}} for clients.
+Every protocol verb executes atomically as a registered \code{ducknng} SQL method,
+so the server runs no R code while handling requests. Leases and read/upload
+holds belong to the client's NNG connection (\code{pipe_id}) and carry a strictly
+monotonic \code{epoch}; closing or dropping a connection immediately releases its
+leases, bumps epochs to fence stale workers, and releases holds.
 }

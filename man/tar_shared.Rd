@@ -3,100 +3,63 @@
 \name{tar_shared}
 \alias{tar_shared}
 \alias{tar_shared_raw}
-\title{Declare a target with a durable shared result}
+\title{Define a targets target backed by a shared tarshare store}
 \usage{
 tar_shared(
   name,
   command,
-  store,
-  pattern = NULL,
+  store = NULL,
   format = c("rds", "file"),
-  context = list(),
-  branch_context = list(),
-  seed = 0L,
-  packages = targets::tar_option_get("packages"),
+  profile = c("portable", "strict"),
+  owner = NULL,
+  context = NULL,
+  seed = NULL,
   ...
 )
 
 tar_shared_raw(
   name,
   command,
-  store,
-  pattern = NULL,
+  store = NULL,
   format = c("rds", "file"),
-  context = list(),
-  branch_context = quote(list()),
-  seed = 0L,
-  packages = targets::tar_option_get("packages"),
+  profile = c("portable", "strict"),
+  owner = NULL,
+  context = NULL,
+  seed = NULL,
   ...
 )
 }
 \arguments{
-\item{name}{Target name. Supply an unquoted symbol to \code{tar_shared()} and a
-character string to \code{tar_shared_raw()}.}
+\item{name}{Target symbol (\code{tar_shared()}) or character string
+(\code{tar_shared_raw()}).}
 
-\item{command}{R command. It is captured without evaluation by \code{tar_shared()}.
-Supply an expression object, usually made with \code{quote()}, to
-\code{tar_shared_raw()}.}
+\item{command}{Target R expression (unevaluated for \code{tar_shared()}, language
+object for \code{tar_shared_raw()}).}
 
-\item{store}{A \code{\link[=tarshare_connect]{tarshare_connect()}} description, evaluated when the target is declared.}
+\item{store}{Optional expression or symbol evaluating to a \code{tarshare_store}
+at pipeline runtime; defaults to \code{NULL}, which resolves
+\code{\link[=tarshare_default_store]{tarshare_default_store()}}.}
 
-\item{pattern}{Dynamic branching pattern, captured by \code{tar_shared()}. Supply
-an expression object or \code{NULL} to \code{tar_shared_raw()}.}
+\item{format}{Result format: \code{"rds"} (default) or \code{"file"}.}
 
-\item{format}{Either \code{"rds"} for an R value or \code{"file"} for files created with
-\code{\link[=tarshare_path]{tarshare_path()}}. Delivered files belong to the store mirror; downstream
-commands must treat them as immutable.}
+\item{profile}{Key profile: \code{"portable"} (default) or \code{"strict"}.}
 
-\item{context}{External context, evaluated once when the target is declared.
-Use \code{\link[=tarshare_context]{tarshare_context()}} to snapshot options, resources and provider identities.
-Its canonical identity is embedded in the target command and the shared key.
-For the raw factory, supply a value, not a quoted expression.}
+\item{owner}{Optional retention owner override.}
 
-\item{branch_context}{Target-derived context, captured as an expression.
-Use this for upstream targets and dynamic branch values, not ambient state.}
+\item{context}{Optional \code{\link[=tarshare_context]{tarshare_context()}} object.}
 
-\item{seed}{Seed input for \code{\link[=tarshare_run]{tarshare_run()}}. This also remains a runtime
-expression in \code{tar_shared()}; supply an expression object or literal value
-to \code{tar_shared_raw()}. The effective RNG stream is derived from the shared
-computation key, independently of the target name. Give independent
-stochastic replicates distinct seeds or replicate identities in \code{context}.}
+\item{seed}{Optional integer RNG seed.}
 
-\item{packages}{Character vector of packages to load for this target and
-include in its execution identity. Evaluated when the target is declared.}
-
-\item{...}{Other arguments to \code{\link[targets:tar_target_raw]{targets::tar_target_raw()}}, such as
-\code{iteration}, \code{cue}, \code{memory}, \code{deployment}, or a public CAS \code{repository}.
-Nonlocal file outputs are copied before repository upload; return the whole
-bundle directory or every sidecar. Overrides of \code{deps} and \code{string} are unsupported:
-ordinary dependency detection and command invalidation remain enabled.}
+\item{...}{Further arguments passed to \code{\link[targets:tar_target_raw]{targets::tar_target_raw()}}.}
 }
 \value{
-A target definition object to include in a targets pipeline.
+A \code{targets} target object.
 }
 \description{
-These factories create ordinary targets whose commands use \code{\link[=tarshare_run]{tarshare_run()}}.
-\code{targets} still schedules the work, tracks dependencies, and owns each
-pipeline's metadata. An existing shared result avoids evaluating the original
-command after the target is dispatched.
-}
-\details{
-The command, branch context, and seed are embedded as unquoted expressions
-in the generated command. This preserves the ordinary static dependency
-analysis of \code{targets}, including dynamic branch inputs. No target metadata
-is read or modified by these factories.
-
-Only the declared computation is shared. Operations which observe the target
-name, pipeline directory, time, or other external state need appropriate
-explicit context; they are not made independent of that state by this
-factory. See \code{\link[=tarshare_run]{tarshare_run()}} for the key contract.
-}
-\examples{
-store <- tarshare_connect(path = tempfile("tarshare-"))
-tar_shared(result, sum(data), store)
-tar_shared(
-  simulations, stats::rnorm(2), store,
-  pattern = map(replicate_id), branch_context = list(replicate = replicate_id)
-)
-tar_shared_raw("result", quote(sum(data)), store)
+Creates a \code{targets} target whose computation runs through \code{\link[=tarshare_run]{tarshare_run()}}.
+Transport parameters (URLs, mirror directories, TLS passwords, S3 secrets)
+are resolved at runtime via \code{\link[=tarshare_default_store]{tarshare_default_store()}} or \code{store}, never
+embedded literally in \verb{_targets/meta/meta}. Switching between a local
+directory store, a served NNG store, and an S3 bucket does not invalidate
+existing targets.
 }

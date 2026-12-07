@@ -1,231 +1,106 @@
+library(tinytest)
 library(tarshare)
+source("helper-tarshare.R")
 
-tarshare_identity <- tarshare:::tarshare_identity
-tarshare_package_records <- tarshare:::tarshare_package_records
-tarshare_package_record <- tarshare:::tarshare_package_record
+local({
 
-identity_for <- function(command, values = list(), context = list(), seed = 0L,
-                         packages = character()) {
-  tarshare_identity(command, list2env(values, parent = baseenv()),
-                  context = context, seed = seed, packages = packages)
-}
+tmp <- ts_tempdir("ts-id-")
+on.exit(unlink(tmp, recursive = TRUE), add = TRUE)
 
-# identities depend on referenced values, not evaluation environments
-(function() {
-  a <- identity_for(quote(x + 1L), list(x = 2L, unused = "first"))
-  b <- identity_for(quote(x + 1L), list(x = 2L, unused = new.env()))
-  expect_identical(a, b)
-  expect_match(a$key, "^[0-9a-f]{64}$")
-  expect_identical(typeof(a$seed), "integer")
-  expect_true(a$seed > 0L)
-  expect_true(a$seed <= .Machine$integer.max)
-  expect_false(identical(a$key, identity_for(quote(x + 1L), list(x = 3L))$key))
-  expect_false(identical(a$key, identity_for(quote(x + 2L), list(x = 2L))$key))
-})()
+# 1. Context profiles: portable vs strict
+ctx_p <- tarshare_context(packages = "stats", extra = list(build = "hg38"), profile = "portable")
+ctx_s <- tarshare_context(packages = "stats", extra = list(build = "hg38"), profile = "strict")
+expect_identical(ctx_p$profile, "portable")
+expect_identical(ctx_s$profile, "strict")
+expect_true(is.null(ctx_p$platform$sysname))
+expect_true(nzchar(ctx_s$platform$sysname))
+expect_error(tarshare_context(packages = "definitely_not_a_real_pkg_xyz"), "not installed")
 
-# user helper bodies, defaults and captured globals participate
-(function() {
-  make_helper <- function(k, default = 1L) {
-    env <- list2env(list(k = k), parent = baseenv())
-    f <- eval(quote(function(x = 1L) x + k), env)
-    formals(f)$x <- default
-    f
-  }
-  first <- identity_for(quote(helper()), list(helper = make_helper(2L)))$key
-  expect_identical(first,
-                   identity_for(quote(helper()), list(helper = make_helper(2L)))$key)
-  expect_false(identical(first,
-    identity_for(quote(helper()), list(helper = make_helper(3L)))$key))
-  expect_false(identical(first,
-    identity_for(quote(helper()), list(helper = make_helper(2L, 4L)))$key))
-  changed_body <- make_helper(2L)
-  body(changed_body) <- quote(x * k)
-  expect_false(identical(first,
-    identity_for(quote(helper()), list(helper = changed_body))$key))
-})()
+# 2. Portable alpha-normalization of explicit inputs
+k1 <- tarshare_key(x * 2 + y, inputs = list(x = 10, y = 5), profile = "portable")
+k2 <- tarshare_key(a * 2 + b, inputs = list(a = 10, b = 5), profile = "portable")
+k3 <- tarshare_key(a * 2 + b, inputs = list(a = 10, b = 6), profile = "portable")
+expect_identical(k1, k2)
+expect_false(identical(k1, k3))
 
-# nested helpers and captured default expressions are tracked
-(function() {
-  helper <- function(k) {
-    env <- list2env(list(k = k), parent = baseenv())
-    env$inner <- eval(quote(function(x = k) x * 2L), env)
-    eval(quote(function() inner()), env)
-  }
-  a <- identity_for(quote(f()), list(f = helper(2L)))
-  b <- identity_for(quote(f()), list(f = helper(3L)))
-  expect_false(identical(a$key, b$key))
-})()
+# Strict profile keeps variable names distinct
+ks1 <- tarshare_key(x * 2 + y, inputs = list(x = 10, y = 5), profile = "strict")
+ks2 <- tarshare_key(a * 2 + b, inputs = list(a = 10, b = 5), profile = "strict")
+expect_false(identical(ks1, ks2))
 
-# function-position lookup skips nonfunction shadow bindings
-(function() {
-  outer <- new.env(parent = baseenv())
-  outer$f <- eval(quote(function(x) x + 1L), outer)
-  inner <- list2env(list(f = 99, x = 1L), parent = outer)
-  before <- tarshare_identity(quote(f(x)), inner)
-  expect_identical(eval(quote(f(x)), inner), 2L)
-  inner$f <- 100
-  expect_identical(before, tarshare_identity(quote(f(x)), inner))
-  outer$f <- eval(quote(function(x) x + 2L), outer)
-  expect_false(identical(before$key, tarshare_identity(quote(f(x)), inner)$key))
-  before <- tarshare_identity(quote(list(f, f(x))), inner)
-  inner$f <- 101
-  expect_false(identical(before$key, tarshare_identity(quote(list(f, f(x))), inner)$key))
-})()
+# 3. Closure + transitive helper capture + srcref invariance
+helper <- function(z) z + scale_factor
+scale_factor <- 3
+kh1 <- tarshare_key(helper(x), inputs = list(x = 10))
+scale_factor <- 4
+kh2 <- tarshare_key(helper(x), inputs = list(x = 10))
+expect_false(identical(kh1, kh2))
 
-# explicit context tracks methods selected by dynamic dispatch
-(function() {
-  env <- new.env(parent = baseenv())
-  env$g <- eval(quote(function(x) UseMethod("g")), env)
-  env$g.item <- eval(quote(function(x) unclass(x) + 1L), env)
-  env$x <- structure(1L, class = "item")
-  a <- tarshare_identity(quote(g(x)), env, context = list(method = env$g.item))
-  env$g.item <- eval(quote(function(x) unclass(x) + 2L), env)
-  b <- tarshare_identity(quote(g(x)), env, context = list(method = env$g.item))
-  expect_false(identical(a$key, b$key))
-})()
+# 4. Real R objects: lm, formula, NSE subset, and data.table .internal.selfref
+df <- data.frame(x = 1:8, y = 3 * (1:8) + 2)
+fit1 <- local({ lm(y ~ x, data = df) })
+fit2 <- local({ noise <- 123; lm(y ~ x, data = df) })
+expect_identical(
+  tarshare_key(coef(m), inputs = list(m = fit1)),
+  tarshare_key(coef(m), inputs = list(m = fit2))
+)
+# NSE expression with unbound column name works cleanly
+expect_true(nzchar(tarshare_key(subset(df, x > 3), inputs = list(df = df))))
 
-# recursive and mutually recursive closures have finite identities
-(function() {
-  recursive <- function(offset) {
-    env <- list2env(list(offset = offset), parent = baseenv())
-    env$f <- eval(quote(function(x) if (x > 0L) g(x - 1L) else offset), env)
-    env$g <- eval(quote(function(x) if (x > 0L) f(x - 1L) else offset), env)
-    env$f
-  }
-  a <- identity_for(quote(f(3L)), list(f = recursive(1L)))
-  expect_identical(a, identity_for(quote(f(3L)), list(f = recursive(1L))))
-  expect_false(identical(a$key,
-    identity_for(quote(f(3L)), list(f = recursive(2L)))$key))
-  env <- new.env(parent = baseenv())
-  env$f <- eval(quote(function(n) if (n > 0L) f(n - 1L) else 0L), env)
-  expect_match(tarshare_identity(quote(f(3L)), env)$key, "^[0-9a-f]{64}$")
-})()
+# Synthetic data.table with .internal.selfref externalptr (works even if data.table not installed)
+dt_fake <- structure(
+  data.frame(a = 1:3, b = c("x", "y", "z"), stringsAsFactors = FALSE),
+  class = c("data.table", "data.frame"),
+  .internal.selfref = methods::new("externalptr")
+)
+expect_true(nzchar(tarshare_key(nrow(d), inputs = list(d = dt_fake))))
+packed_dt <- tarshare:::tarshare_pack_rds(dt_fake)
+restored_dt <- tarshare:::tarshare_unpack_rds_raw(packed_dt$inline)
+expect_true(inherits(restored_dt, "data.table"))
+expect_identical(restored_dt$a, 1:3)
 
-# source references and source locations are excluded
-(function() {
-  helper <- function(text) eval(parse(text = text, keep.source = TRUE),
-                                new.env(parent = baseenv()))
-  f <- helper("function(x) { x + 1L }")
-  g <- helper("# a different source location\n\nfunction(x) {\n x + 1L\n}")
-  expect_identical(identity_for(quote(f(2L)), list(f = f)),
-                   identity_for(quote(f(2L)), list(f = g)))
-  first <- parse(text = "x + 1L", keep.source = TRUE)[[1L]]
-  second <- parse(text = "\n# same expression\nx + 1L", keep.source = TRUE)[[1L]]
-  expect_identical(identity_for(first, list(x = 2L)),
-                   identity_for(second, list(x = 2L)))
-})()
+# Raw externalptr outside data.table is still rejected cleanly
+expect_error(
+  tarshare_key(x, inputs = list(x = methods::new("externalptr"))),
+  "externalptr"
+)
 
-# ordinary types, attributes and names remain semantic
-(function() {
-  key <- function(x) identity_for(quote(x), list(x = x))$key
-  expect_false(identical(key(1L), key(1)))
-  expect_false(identical(key(c(a = 1L)), key(c(b = 1L))))
-  expect_false(identical(key(1L), key(structure(1L, class = "tagged_number"))))
-  expect_false(identical(key(factor("a", levels = c("a", "b"))),
-                         key(factor("a", levels = c("a", "c")))))
-  expect_false(identical(key(matrix(1:4, 2L)), key(1:4)))
-  expect_identical(key(1:3), key(c(1L, 2L, 3L)))
-  expect_false(identical(key(list(a = 1L, b = 2L)), key(list(b = 2L, a = 1L))))
-})()
+# 5. tarshare_file: content-addressed identity + immutable vctrs semantics
+f1 <- file.path(tmp, "a.txt")
+f2 <- file.path(tmp, "b.txt")
+f3 <- file.path(tmp, "c.txt")
+writeLines("same-content", f1)
+writeLines("same-content", f2)
+writeLines("other-content", f3)
 
-# file references use content IDs, names and order instead of locations
-(function() {
-  refs <- function(paths, ids, names = c("one", "two")) {
-    structure(paths, class = "tarshare_file", tarshare_id = ids, names = names)
-  }
-  ids <- c("content-one", "content-two")
-  a <- refs(c("/project-a/x.txt", "/project-a/y.txt"), ids)
-  b <- refs(c("/project-b/new-x.txt", "/project-b/new-y.txt"), ids)
-  key <- function(x) identity_for(quote(x), list(x = x))$key
-  expect_identical(key(a), key(b))
-  expect_false(identical(key(a), key(refs(unclass(b), rev(ids)))))
-  expect_false(identical(key(a), key(refs(unclass(b), ids, c("alpha", "two")))))
-  expect_false(identical(key(a), key(as.character(a))))
-  expect_error(key(structure("x", class = "tarshare_file")), "Invalid tarshare_file")
-})()
+tf1 <- tarshare_file(c(input = f1))
+tf2 <- tarshare_file(c(input = f2))
+tf3 <- tarshare_file(c(input = f3))
+expect_identical(
+  tarshare_key(readLines(f), inputs = list(f = tf1)),
+  tarshare_key(readLines(f), inputs = list(f = tf2))
+)
+expect_false(identical(
+  tarshare_key(readLines(f), inputs = list(f = tf1)),
+  tarshare_key(readLines(f), inputs = list(f = tf3))
+))
 
-# namespace functions and recursive installed dependencies are fingerprinted
-(function() {
-  records <- tarshare_package_records("vctrs")
-  expect_true(all(c("vctrs", "rlang", "lifecycle", "cli", "glue") %in% names(records)))
-  expect_identical(records$vctrs$Version, as.character(packageVersion("vctrs")))
-  expect_true("Built" %in% names(records$vctrs))
-  original <- tarshare_package_records
-  altered_identity <- tarshare_identity
-  hook <- new.env(parent = environment(tarshare_identity))
-  hook$tarshare_package_records <- function(packages, required) {
-    expect_true("stats" %in% packages)
-    records <- original(packages, required)
-    records$stats$RemoteSha <- "another-installation-revision"
-    records
-  }
-  environment(altered_identity) <- hook
-  env <- list2env(list(x = 1:3), parent = baseenv())
-  a <- tarshare_identity(quote(stats::median(x)), env)
-  b <- altered_identity(quote(stats::median(x)), env)
-  expect_false(identical(a$key, b$key))
-  a <- identity_for(quote(f(x)), list(f = stats::median, x = 1:3))
-  f <- stats::median
-  body(f) <- quote(x[[1L]])
-  b <- identity_for(quote(f(x)), list(f = f, x = 1:3))
-  expect_false(identical(a$key, b$key))
-  expect_false(identical(identity_for(quote(1L))$key,
-                         identity_for(quote(1L), packages = "stats")$key))
-  expect_error(identity_for(quote(1L), packages = "tarshare_uninstalled_test_package"),
-               "Required package is not installed")
-})()
+# Subsetting, concatenation, immutability
+both <- c(tf1, tf3)
+expect_true(inherits(both, "tarshare_file"))
+expect_identical(length(both), 2L)
+expect_identical(as.character(both[1L]), as.character(tf1))
+expect_identical(vctrs::vec_c(tf1, tf3), both)
+expect_error(c(tf1, f2), "tarshare_file")
+expect_error({ both[1L] <- f2 }, "immutable")
+expect_error({ length(both) <- 1L }, "immutable")
 
-# context and user seed control identity and computation seed
-(function() {
-  a <- identity_for(quote(stats::runif(3L)), context = list(tool = "1"), seed = 42L)
-  expect_identical(a,
-    identity_for(quote(stats::runif(3L)), context = list(tool = "1"), seed = 42))
-  b <- identity_for(quote(stats::runif(3L)), context = list(tool = "2"), seed = 42L)
-  c <- identity_for(quote(stats::runif(3L)), context = list(tool = "1"), seed = 43L)
-  expect_false(identical(a$key, b$key))
-  expect_false(identical(a$key, c$key))
-  expect_false(identical(a$seed, c$seed))
-  expect_error(identity_for(quote(1L), seed = -1L), "nonnegative R integer")
-  expect_error(identity_for(quote(1L), seed = 0.5), "nonnegative R integer")
-})()
-
-# package installation dates are excluded while ABI metadata remains
-(function() {
-  description <- list(Package = "stats", Version = "1.0", RemoteSha = "commit-one",
-    Built = "R 4.5.3; x86_64-pc-linux-gnu; 2026-01-01 12:00:00 UTC; unix")
-  original <- tarshare_package_records
-  key <- function(description) {
-    identity <- tarshare_identity
-    hook <- new.env(parent = environment(identity))
-    hook$tarshare_package_records <- function(packages, required) {
-      records <- original(packages, required)
-      records$stats <- tarshare_package_record(description)
-      records
-    }
-    environment(identity) <- hook
-    identity(quote(stats::median(1:3)), new.env(parent = baseenv()))$key
-  }
-  first <- key(description)
-  description$Built <- "R 4.5.3; x86_64-pc-linux-gnu; 2026-10-01 16:00:00 UTC; unix"
-  expect_identical(first, key(description))
-  description$Built <- "R 4.5.3; aarch64-apple-darwin; 2026-10-01 16:00:00 UTC; unix"
-  expect_false(identical(first, key(description)))
-})()
-
-# live values and active dependencies are rejected
-(function() {
-  expect_error(identity_for(quote(x), list(x = new.env())), "live environments")
-  expect_error(identity_for(quote(x), list(x = list(inner = new.env()))), "live environments")
-  expect_error(identity_for(quote(x), list(x = structure(1L, state = new.env()))),
-               "live environments")
-  expect_error(identity_for(quote(1L), context = list(state = new.env())),
-               "live environments")
-  expect_error(identity_for(quote(x), list(x = new("externalptr"))), "external pointers")
-  connection <- file(tempfile(), "w")
-  expect_error(identity_for(quote(x), list(x = connection)), "connections")
-  close(connection)
-  env <- new.env(parent = baseenv())
-  makeActiveBinding("x", function() 1L, env)
-  expect_error(tarshare_identity(quote(x), env), "active binding")
-  expect_error(tarshare_identity(quote(missing_value), env), "Cannot resolve command dependency")
-})()
+# Directory hashing via tarshare_file()
+subd <- file.path(tmp, "sub")
+dir.create(subd)
+writeLines("one", file.path(subd, "1.txt"))
+tf_dir1 <- tarshare_file(subd)
+writeLines("two", file.path(subd, "1.txt"))
+tf_dir2 <- tarshare_file(subd)
+expect_false(identical(attr(tf_dir1, "tarshare_id"), attr(tf_dir2, "tarshare_id")))
+})

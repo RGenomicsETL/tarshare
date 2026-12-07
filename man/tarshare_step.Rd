@@ -2,29 +2,31 @@
 % Please edit documentation in R/run.R
 \name{tarshare_step}
 \alias{tarshare_step}
-\title{Record a durable step}
+\title{Durable ordered checkpoint step inside a run}
 \usage{
-tarshare_step(name, expr)
+tarshare_step(name, expr, format = c("rds", "file"), env = parent.frame())
 }
 \arguments{
-\item{name}{Step name, unique within the command.}
+\item{name}{Step label (must match across replays at the same sequence index).}
 
-\item{expr}{Expression to evaluate.}
+\item{expr}{R expression to checkpoint (captured unevaluated).}
+
+\item{format}{Step value format: \code{"rds"} (default) or \code{"file"}.}
+
+\item{env}{Evaluation environment (default \code{parent.frame()}).}
 }
 \value{
-The value of \code{expr}, live or recorded.
+The step value (or mirror paths when \code{format = "file"}).
 }
 \description{
-Inside a command run by \code{\link[=tarshare_run]{tarshare_run()}} or a task handler, evaluates \code{expr}
-once per \code{name} and records its self-contained R value in the store. If the
-process dies and another process takes over the key, the recorded value is
-returned without evaluating \code{expr} again. Steps of one key are deleted when
-its result is published.
+Records an ordered step (\verb{seq = 1, 2, ...}) in the active run's event log.
+Before evaluating \code{expr}, records \code{"started"} intent fenced on the run's
+monotonic \code{epoch}. After evaluating \code{expr}, commits the result (inline or in
+CAS, supporting both \code{format = "rds"} and \code{format = "file"}). On replay,
+returns the recorded value without re-executing \code{expr}, and signals
+\code{tarshare_replay_mismatch} if the step name at that sequence position changed.
 }
 \details{
-Do not return temporary staging paths from \code{\link[=tarshare_path]{tarshare_path()}} as step values:
-staging directories belong to the running process and vanish on crash.
-
-A step needs the lease of its key: if the lease was lost, for example to a
-cancellation, \code{tarshare_step()} signals a \code{tarshare_lease_lost} error.
+When called outside an active \code{\link[=tarshare_run]{tarshare_run()}} or \code{\link[=tarshare_worker]{tarshare_worker()}}, simply
+evaluates \code{expr} directly.
 }

@@ -2,20 +2,21 @@
 % Please edit documentation in R/repository.R
 \name{tarshare_repository}
 \alias{tarshare_repository}
-\title{Use a store as a targets content repository}
+\title{Create a targets content-addressable repository backed by tarshare}
 \usage{
-tarshare_repository(store, consistent = FALSE)
+tarshare_repository(store = NULL)
 }
 \arguments{
-\item{store}{A \code{\link[=tarshare_connect]{tarshare_connect()}} description.}
-
-\item{consistent}{Passed to \code{\link[targets:tar_repository_cas]{targets::tar_repository_cas()}}.}
+\item{store}{Optional \code{tarshare_store} handle (registered via
+\code{\link[=tarshare_use_store]{tarshare_use_store()}} if supplied); defaults to \code{NULL}, resolving
+\code{\link[=tarshare_default_store]{tarshare_default_store()}} at runtime.}
 }
 \value{
-A \code{targets} repository object for \code{tar_option_set(repository = )}.
+A \code{targets} repository format string.
 }
 \description{
-Returns a \code{\link[targets:tar_repository_cas]{targets::tar_repository_cas()}} repository which keeps the data
-of ordinary targets in a tarshare store. Each object is pinned by the
-\code{targets} store that uploaded or downloaded it.
+Returns a \code{\link[targets:tar_repository_cas]{targets::tar_repository_cas()}} format string that stores and
+retrieves target payloads directly in a tarshare store's CAS layer
+(\verb{ducknng_obj_*} or streaming NNG RPC relay) without embedding store
+credentials in \verb{_targets/meta/meta}.
 }

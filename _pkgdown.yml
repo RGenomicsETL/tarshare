@@ -13,6 +13,7 @@ articles:
 - title: Guides
   navbar: ~
   contents:
+  - tarshare
   - identity
   - files
   - durable
@@ -20,38 +21,47 @@ articles:
   - operations
 
 reference:
-- title: Declare shared computations
-  desc: Wrap a target or an expression so its result is looked up before it runs.
+- title: Shared runs and targets
+  desc: Run durable, content-addressed computations directly or inside targets pipelines.
   contents:
-  - tar_shared
   - tarshare_run
-  - tarshare_step
-- title: Stores
-  desc: Serve a store, describe it for clients, and keep content objects in a DuckLake.
+  - tar_shared
+  - tarshare_key
+  - tarshare_repository
+- title: Durable steps, timers, signals, and async handles
+  desc: Checkpoint multi-step workflows, suspend cleanly on timers or signals, and compose concurrent runs.
   contents:
-  - tarshare_serve
+  - tarshare_step
+  - tarshare_step_retrying
+  - tarshare_sleep
+  - tarshare_wait_signal
+  - tarshare_dispatch
+  - tarshare_await
+  - tarshare_status
+  - tarshare_worker
+- title: Stores and servers
+  desc: Connect to serverless local/S3 object stores or serve a DuckDB + ducknng control plane.
+  contents:
   - tarshare_connect
   - tarshare_disconnect
+  - tarshare_use_store
+  - tarshare_path
+  - tarshare_serve
   - tarshare_stop
-  - tarshare_lake
-  - tarshare_repository
-- title: Task calls
-  desc: Queue calls of named handlers and run them in worker processes.
-  contents:
-  - tarshare_tasks
-- title: Inputs and context
-  desc: Declare what the computation depends on beyond its code.
+- title: Inputs and execution context
+  desc: Identify files by content and declare portable or strict environment contexts.
   contents:
   - tarshare_context
   - tarshare_file
   - tarshare_file_vector
-  - tarshare_path
-- title: Retention and collection
-  desc: Who holds a result, and how unreferenced data is removed.
+- title: Retention and garbage collection
+  desc: Manage pins, synchronize with targets, reclaim CAS blobs, and prune client mirrors.
   contents:
   - tarshare_owner
-  - tarshare_retention
-- title: internal
+  - tarshare_retain
+  - tarshare_collect
+  - tarshare_mirror_prune
+- title: Internal
   contents:
   - tarshare_cas
   - tarshare-package

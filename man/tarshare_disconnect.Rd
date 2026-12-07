@@ -2,18 +2,17 @@
 % Please edit documentation in R/client.R
 \name{tarshare_disconnect}
 \alias{tarshare_disconnect}
-\title{Disconnect from a store}
+\title{Disconnect a tarshare store handle}
 \usage{
 tarshare_disconnect(store)
 }
 \arguments{
-\item{store}{A \code{\link[=tarshare_connect]{tarshare_connect()}} description.}
+\item{store}{A \code{tarshare_store} object from \code{\link[=tarshare_connect]{tarshare_connect()}}.}
 }
 \value{
 \code{NULL}, invisibly.
 }
 \description{
-Closes this process's connection to the store. Leases held by the
-connection are released by the server. For a path store the private
-server stops too. The description stays usable: the next use reconnects.
+Releases the client connection (immediately releasing any held server leases
+and holds) and frees underlying DuckDB/NNG resources.
 }

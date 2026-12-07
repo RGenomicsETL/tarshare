@@ -1,6 +1,7 @@
 ^\.github$
 ^\.git$
 ^\.gitignore$
+^\.pi$
 ^.*\.Rcheck$
 ^tarshare_.*\.tar\.gz$
 ^README\.Rmd$

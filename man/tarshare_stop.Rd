@@ -2,7 +2,7 @@
 % Please edit documentation in R/server.R
 \name{tarshare_stop}
 \alias{tarshare_stop}
-\title{Stop a served store}
+\title{Stop a served tarshare store}
 \usage{
 tarshare_stop(server)
 }
@@ -13,5 +13,5 @@ tarshare_stop(server)
 \code{NULL}, invisibly.
 }
 \description{
-Stop a served store
+Stop a served tarshare store
 }

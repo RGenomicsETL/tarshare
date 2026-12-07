@@ -1,231 +1,370 @@
-# A fingerprint describes only the command's statically referenced bindings.
-# Dynamic lookups, process state and external tools belong in explicit context.
-tarshare_identity <- function(command, envir, context = list(), seed = 0L,
-                            packages = character()) {
-  if (!is.environment(envir)) stop("`envir` must be an environment.", call. = FALSE)
-  if (!is.numeric(seed) || length(seed) != 1L || !is.finite(seed)) {
-    stop("`seed` must be a single nonnegative R integer.", call. = FALSE)
-  }
-  if (seed < 0 || seed > .Machine$integer.max || seed != trunc(seed)) {
-    stop("`seed` must be a single nonnegative R integer.", call. = FALSE)
-  }
-  if (!is.character(packages) || anyNA(packages) || any(!nzchar(packages))) {
-    stop("`packages` must contain package names.", call. = FALSE)
-  }
-  seed <- as.integer(seed)
-  used_packages <- unique(c("base", packages))
-  qualified <- list()
-  stack <- list()
-
-  # Namespace references are not ordinary globals according to codetools.
-  # Record direct references explicitly, but do not walk namespace internals.
-  scan_qualified <- function(x) {
-    if (missing(x)) return(invisible(NULL))
-    op <- if (is.call(x) && length(x) == 3L && is.symbol(x[[1L]])) as.character(x[[1L]]) else ""
-    if (op %in% c("::", ":::")) {
-      pkg <- tarshare_symbol_name(x[[2L]])
-      member <- tarshare_symbol_name(x[[3L]])
-      if (!is.null(pkg) && !is.null(member)) {
-        token <- paste0(pkg, op, member)
-        used_packages <<- unique(c(used_packages, pkg))
-        qualified[[token]] <<- list(package = pkg, member = member, exported = identical(op, "::"))
-      }
-    }
-    if (tarshare_is_container(x)) invisible(lapply(as.list.default(x), scan_qualified))
-    invisible(NULL)
-  }
-
-  read_binding <- function(name, env, function_position = FALSE) {
-    while (!identical(env, emptyenv())) {
-      if (exists(name, envir = env, inherits = FALSE)) {
-        if (bindingIsActive(name, env)) {
-          stop("Cannot fingerprint active binding `", name, "`.", call. = FALSE)
-        }
-        value <- get(name, envir = env, inherits = FALSE)
-        if (!function_position || is.function(value)) return(value)
-      }
-      env <- parent.env(env)
-    }
-    stop("Cannot resolve command dependency `", name, "`.", call. = FALSE)
-  }
-
-  bindings <- function(fun) {
-    globals <- codetools::findGlobals(fun, merge = FALSE)
-    collect <- function(names, function_position) {
-      names <- sort(unique(as.character(names)), method = "radix")
-      structure(lapply(names, function(name) {
-        snapshot(read_binding(name, environment(fun), function_position))
-      }), names = names)
-    }
-    list(variables = collect(globals$variables, FALSE),
-         functions = collect(globals$functions, TRUE))
-  }
-
-  attributes_snapshot <- function(x, ast = FALSE) {
-    attrs <- attributes(x)
-    if (ast) attrs[c("srcref", "wholeSrcref", "srcfile", "source")] <- NULL
-    if (length(attrs) == 0L) return(NULL)
-    lapply(attrs, snapshot)
-  }
-
-  function_snapshot <- function(fun) {
-    if (is.primitive(fun)) {
-      return(list(type = typeof(fun), code = deparse(fun),
-                  attributes = attributes_snapshot(fun, ast = TRUE)))
-    }
-    ancestor <- which(vapply(stack, identical, logical(1L), y = fun))
-    if (length(ancestor) > 0L) return(list(type = "function_reference", depth = ancestor[[1L]]))
-    stack[[length(stack) + 1L]] <<- fun
-    on.exit(stack[[length(stack)]] <<- NULL, add = TRUE)
-    env <- environment(fun)
-    pkg <- if (isNamespace(env)) getNamespaceName(env) else if (
-      identical(env, baseenv())) "base" else NULL
-    if (!is.null(pkg)) used_packages <<- unique(c(used_packages, pkg))
-    if (is.null(pkg)) {
-      scan_qualified(formals(fun))
-      scan_qualified(body(fun))
-    }
-    list(type = "closure", package = pkg,
-         formals = snapshot(formals(fun), ast = TRUE),
-         body = snapshot(body(fun), ast = TRUE),
-         attributes = attributes_snapshot(fun, ast = TRUE),
-         bindings = if (is.null(pkg)) bindings(fun) else NULL)
-  }
-
-  snapshot <- function(x, ast = FALSE) {
-    if (missing(x)) return(list(type = "missing_argument"))
-    type <- typeof(x)
-    if (tarshare_is_live(x)) {
-      stop("Cannot fingerprint live environments, external pointers or connections; ",
-           "supply an immutable value or explicit context instead.", call. = FALSE)
-    }
-    if (is.function(x)) return(function_snapshot(x))
-    if (inherits(x, "tarshare_file")) return(file_snapshot(x))
-    if (is.null(x)) return(list(type = "NULL"))
-    if (is.symbol(x)) return(list(type = "symbol", name = as.character(x)))
-    if (tarshare_is_container(x)) {
-      return(list(type = type, s4 = isS4(x),
-                  values = lapply(as.list.default(x), snapshot, ast = ast),
-                  attributes = attributes_snapshot(x, ast = ast)))
-    }
-    if (is.atomic(x)) {
-      # Materialize ALTREP vectors so equal values have the same representation.
-      data <- vector(type, length(x))
-      data[] <- x
-      if (is.character(data)) data <- tarshare_canonical_paths(data)
-      return(list(type = type, s4 = isS4(x), values = data,
-                  attributes = attributes_snapshot(x, ast = ast)))
-    }
-    if (isS4(x)) {
-      return(list(type = type, s4 = TRUE,
-                  attributes = attributes_snapshot(x, ast = ast)))
-    }
-    stop("Unsupported value type in computation identity: ", type, call. = FALSE)
-  }
-
-  file_snapshot <- function(x) {
-    ids <- tarshare_file_ids(x)
-    if (!is.character(x) || anyNA(ids) || any(!nzchar(ids))) {
-      stop("Invalid tarshare_file content identity.", call. = FALSE)
-    }
-    attrs <- attributes(x)
-    attrs$tarshare_id <- NULL
-    list(type = "tarshare_file", ids = snapshot(ids), attributes = snapshot(attrs))
-  }
-
-  thunk <- function() NULL
-  body(thunk) <- command
-  environment(thunk) <- envir
-  scan_qualified(command)
-  command_snapshot <- snapshot(command, ast = TRUE)
-  binding_snapshot <- bindings(thunk)
-  context_snapshot <- snapshot(context)
-  qualified_snapshot <- list()
-  for (token in sort(as.character(names(qualified)), method = "radix")) {
-    ref <- qualified[[token]]
-    available <- length(find.package(ref$package, quiet = TRUE)) > 0L
-    resolved <- if (available) tryCatch({
-      value <- if (ref$exported) getExportedValue(ref$package, ref$member) else
-        get(ref$member, envir = asNamespace(ref$package), inherits = FALSE)
-      list(available = TRUE, value = value)
-    }, error = function(e) list(available = FALSE)) else list(available = FALSE)
-    qualified_snapshot[[token]] <- if (resolved$available) {
-      list(available = TRUE, value = snapshot(resolved$value))
-    } else list(available = FALSE)
-  }
-  implementation_version <- if ("tarshare" %in% loadedNamespaces()) {
-    as.character(getNamespaceVersion("tarshare"))
-  } else tryCatch(as.character(utils::packageVersion("tarshare")),
-                  error = function(e) "development")
-  payload <- list(
-    schema = 1L, implementation = list(package = "tarshare", version = implementation_version),
-    R = list(version = as.character(getRversion()), platform = R.version$platform),
-    command = command_snapshot, bindings = binding_snapshot,
-    qualified = qualified_snapshot, context = context_snapshot,
-    packages = tarshare_package_records(used_packages, required = packages),
-    rng = list(kind = "L'Ecuyer-CMRG", normal = "Inversion", sample = "Rejection", seed = seed)
+#' Compute a content-addressed key for an R expression
+#'
+#' Hashes the normalized expression AST, bound inputs, helper closures, package
+#' identities, execution context, output format, and RNG seed into a 64-character
+#' lowercase SHA-256 key.
+#'
+#' When `inputs` is provided, its named values are bound explicitly into the
+#' evaluation scope so non-standard evaluation expressions (such as
+#' `subset(df, x > 2)` or `lm(y ~ x, data = df)`) never fail static global
+#' analysis. Under `profile = "portable"` (the default), explicit `inputs` names
+#' are alpha-normalized by order of first appearance in `expr`, so renaming a
+#' local input variable does not change the key.
+#'
+#' @param expr An unevaluated R expression (captured via `substitute()`).
+#' @param env Evaluation environment used to resolve free variables and helper
+#'   functions not supplied in `inputs`.
+#' @param inputs Optional named list of explicit input values bound for `expr`.
+#' @param format Result format: `"rds"` (default) or `"file"`.
+#' @param seed Optional single integer seed; `NULL` uses a deterministic seed
+#'   derived from the key itself.
+#' @param context Optional [tarshare_context()] object; `NULL` creates a default
+#'   context for `profile`.
+#' @param profile Either `"portable"` (default) or `"strict"`.
+#' @return A 64-character SHA-256 hex string.
+#' @export
+tarshare_key <- function(expr, env = parent.frame(), inputs = NULL,
+                         format = c("rds", "file"), seed = NULL,
+                         context = NULL, profile = c("portable", "strict")) {
+  expr_sub <- substitute(expr)
+  tarshare_key_expr(
+    expr = expr_sub, env = env, inputs = inputs,
+    format = format, seed = seed, context = context, profile = profile
   )
-  key <- digest::digest(payload, algo = "sha256", serializeVersion = 3L)
-  unsigned <- strtoi(substr(key, 1L, 7L), base = 16L) * 16 +
-    strtoi(substr(key, 8L, 8L), base = 16L)
-  list(key = key, seed = as.integer(unsigned %% .Machine$integer.max + 1))
 }
 
-tarshare_symbol_name <- function(x) {
-  if ((is.symbol(x) || is.character(x)) && length(x) == 1L) as.character(x) else NULL
+tarshare_key_expr <- function(expr, env = parent.frame(), inputs = NULL,
+                              format = c("rds", "file"), seed = NULL,
+                              context = NULL, profile = c("portable", "strict")) {
+  format <- match.arg(format)
+  profile <- match.arg(profile)
+  if (is.null(context)) {
+    context <- tarshare_context(profile = profile)
+  } else if (!inherits(context, "tarshare_context")) {
+    stop("context must be NULL or a tarshare_context() object.", call. = FALSE)
+  }
+  if (!is.null(seed)) {
+    seed <- tarshare_count(seed, "seed", min = 0L)
+  }
+  if (!is.null(inputs)) {
+    if (!is.list(inputs)) stop("inputs must be NULL or a named list.", call. = FALSE)
+    if (length(inputs) > 0L) {
+      nms <- names(inputs)
+      if (is.null(nms) || anyNA(nms) || any(!nzchar(nms)) || anyDuplicated(nms)) {
+        stop("inputs must have unique nonempty names.", call. = FALSE)
+      }
+    }
+  }
+
+  clean_ast <- tarshare_strip_srcref(expr)
+  input_names <- if (is.null(inputs)) character() else names(inputs)
+
+  # Alpha-normalize explicit `inputs` symbols under portable profile so
+  # `tarshare_run(x + 1, inputs = list(x = 5))` and `tarshare_run(a + 1, inputs = list(a = 5))`
+  # produce the exact same key.
+  alpha_map <- character()
+  if (profile == "portable" && length(input_names) > 0L) {
+    order_seen <- tarshare_ast_symbol_order(clean_ast, input_names)
+    unused <- sort(setdiff(input_names, order_seen))
+    ordered <- c(order_seen, unused)
+    canonical <- paste0(".__ts_in_", seq_along(ordered))
+    alpha_map <- stats::setNames(canonical, ordered)
+    clean_ast <- tarshare_alpha_rename(clean_ast, alpha_map)
+  }
+
+  # Fingerprint explicit inputs
+  input_fps <- list()
+  pkg_set <- new.env(parent = emptyenv())
+  seen_fns <- new.env(parent = emptyenv())
+
+  if (length(input_names) > 0L) {
+    if (length(alpha_map) > 0L) {
+      for (nm in names(alpha_map)) {
+        canon_nm <- unname(alpha_map[[nm]])
+        input_fps[[canon_nm]] <- tarshare_fingerprint_value(inputs[[nm]], pkg_set, seen_fns)
+      }
+    } else {
+      for (nm in sort(input_names)) {
+        input_fps[[nm]] <- tarshare_fingerprint_value(inputs[[nm]], pkg_set, seen_fns)
+      }
+    }
+  }
+
+  # Inspect free variables in expr that are NOT in explicit `inputs` and ARE bound in `env`.
+  # Unbound symbols (e.g. NSE column names like `subset(df, x > 2)`) are left to AST text.
+  free_syms <- tarshare_find_free_globals(clean_ast, exclude = c(input_names, unname(alpha_map)))
+  bound_fps <- list()
+  for (sym in sort(free_syms)) {
+    found <- tarshare_lookup_binding(sym, env)
+    if (is.null(found)) next
+    if (!is.null(found$namespace)) {
+      pkg_set[[found$namespace]] <- as.character(utils::packageVersion(found$namespace))
+    } else {
+      bound_fps[[sym]] <- tarshare_fingerprint_value(found$value, pkg_set, seen_fns)
+    }
+  }
+
+  # Include any packages referenced via `pkg::fn` or `pkg:::fn` in the AST
+  ns_refs <- tarshare_ast_ns_refs(clean_ast)
+  for (pkg in ns_refs) {
+    if (requireNamespace(pkg, quietly = TRUE)) {
+      pkg_set[[pkg]] <- as.character(utils::packageVersion(pkg))
+    }
+  }
+
+  auto_pkgs <- sort(ls(pkg_set, all.names = TRUE))
+  auto_pkg_versions <- if (length(auto_pkgs) > 0L) {
+    stats::setNames(vapply(auto_pkgs, function(p) pkg_set[[p]], character(1L)), auto_pkgs)
+  } else {
+    character()
+  }
+
+  payload <- list(
+    schema = "tarshare.key.v2",
+    profile = profile,
+    format = format,
+    seed = seed,
+    ast = deparse(clean_ast, width.cutoff = 500L),
+    inputs = input_fps,
+    globals = bound_fps,
+    packages = auto_pkg_versions,
+    context = unclass(context)
+  )
+  digest::digest(payload, algo = "sha256")
 }
 
-# A path to a mirrored file result names an immutable, content-addressed object,
-# so its identity is the object ID and relative path within the bundle rather
-# than the client's mirror location.
-tarshare_canonical_paths <- function(x) {
-  pattern <- "^(.+)/([a-f0-9]{64})/files(/.*)?$"
-  for (i in which(!is.na(x) & grepl(pattern, x))) {
-    root <- sub(pattern, "\\1", x[[i]])
-    id <- sub(pattern, "\\2", x[[i]])
-    entry <- file.path(root, id)
-    if (file.exists(file.path(entry, ".complete")) &&
-        file.exists(file.path(entry, "record.rds"))) {
-      x[[i]] <- paste0("tarshare-object:", id, sub(pattern, "\\3", x[[i]]))
+# Derive a deterministic 31-bit integer RNG seed from a key string.
+tarshare_seed_from_key <- function(key, explicit_seed = NULL) {
+  if (!is.null(explicit_seed)) return(as.integer(explicit_seed))
+  hex8 <- substr(key, 1L, 8L)
+  val <- strtoi(substr(hex8, 1L, 7L), base = 16L)
+  if (is.na(val) || val == 0L) 1L else as.integer(val)
+}
+
+# Strip srcref / srcfile attributes recursively so formatting/line numbers never change keys.
+tarshare_strip_srcref <- function(x) {
+  if (is.null(x) || is.symbol(x) || is.atomic(x)) return(x)
+  if (is.function(x)) {
+    attr(x, "srcref") <- NULL
+    body(x) <- tarshare_strip_srcref(body(x))
+    formals(x) <- tarshare_strip_srcref(formals(x))
+    return(x)
+  }
+  if (is.call(x) || is.pairlist(x) || is.expression(x)) {
+    attr(x, "srcref") <- NULL
+    attr(x, "wholeSrcref") <- NULL
+    attr(x, "srcfile") <- NULL
+    for (i in seq_along(x)) {
+      if (!is.null(x[[i]])) {
+        x[[i]] <- tarshare_strip_srcref(x[[i]])
+      }
     }
   }
   x
 }
 
-# Include hard dependencies recursively; optional/dynamically selected packages
-# can be named in `packages`. Library locations are deliberately not identities.
-tarshare_package_records <- function(packages, required = character()) {
-  records <- list()
-  pending <- unique(packages)
-  while (length(pending) > 0L) {
-    pkg <- sort(pending, method = "radix")[[1L]]
-    pending <- setdiff(pending, pkg)
-    if (pkg %in% names(records) || identical(pkg, "R")) next
-    path <- find.package(pkg, quiet = TRUE)
-    if (length(path) == 0L) {
-      if (pkg %in% required) stop("Required package is not installed: ", pkg, call. = FALSE)
-      records[[pkg]] <- list(available = FALSE)
-      next
+# Collect order of first appearance of target input symbols in AST.
+tarshare_ast_symbol_order <- function(node, targets) {
+  seen <- character()
+  walk <- function(x) {
+    if (is.symbol(x)) {
+      nm <- as.character(x)
+      if (nm %in% targets && !(nm %in% seen)) seen <<- c(seen, nm)
+      return(invisible(NULL))
     }
-    desc <- as.list(read.dcf(file.path(path, "DESCRIPTION"))[1L, ])
-    records[[pkg]] <- tarshare_package_record(desc)
-    dependency_fields <- intersect(c("Depends", "Imports", "LinkingTo"), names(desc))
-    dependencies <- unlist(strsplit(paste(unlist(desc[dependency_fields]), collapse = ","),
-                                    ",", fixed = TRUE), use.names = FALSE)
-    dependencies <- trimws(gsub("\\s*\\([^)]*\\)", "", dependencies))
-    pending <- union(pending, setdiff(dependencies[nzchar(dependencies)], names(records)))
+    if (is.call(x)) {
+      # Skip `$` / `@` RHS field name and `function` formal parameter names
+      head_sym <- if (is.symbol(x[[1L]])) as.character(x[[1L]]) else ""
+      if (head_sym %in% c("$", "@")) {
+        walk(x[[2L]])
+        return(invisible(NULL))
+      }
+      if (head_sym == "function" && length(x) >= 3L) {
+        shadow <- names(x[[2L]])
+        old_targets <- targets
+        targets <<- setdiff(targets, shadow)
+        on.exit(targets <<- old_targets, add = TRUE)
+        walk(x[[3L]])
+        return(invisible(NULL))
+      }
+      for (i in seq_along(x)) walk(x[[i]])
+    } else if (is.pairlist(x) || is.expression(x)) {
+      for (i in seq_along(x)) walk(x[[i]])
+    }
   }
-  records[sort(as.character(names(records)), method = "radix")]
+  walk(node)
+  seen
 }
 
-tarshare_package_record <- function(description) {
-  fields <- c("Package", "Version", "Built", "RemoteSha", "GithubSHA1")
-  record <- description[intersect(fields, names(description))]
-  if (!is.null(record$Built)) {
-    built <- trimws(strsplit(record$Built, ";", fixed = TRUE)[[1L]])
-    # Installation dates do not describe code or ABI compatibility.
-    record$Built <- structure(as.list(built[c(1L, 2L, 4L)]),
-                              names = c("R", "platform", "OS"))
+# Alpha-rename explicit input symbols in AST while respecting `$`, `@`, and local lambdas.
+tarshare_alpha_rename <- function(node, mapping) {
+  if (length(mapping) == 0L) return(node)
+  if (is.symbol(node)) {
+    nm <- as.character(node)
+    if (nm %in% names(mapping)) return(as.name(mapping[[nm]]))
+    return(node)
   }
-  record
+  if (is.call(node)) {
+    head_sym <- if (is.symbol(node[[1L]])) as.character(node[[1L]]) else ""
+    if (head_sym %in% c("$", "@")) {
+      node[[2L]] <- tarshare_alpha_rename(node[[2L]], mapping)
+      return(node)
+    }
+    if (head_sym == "function" && length(node) >= 3L) {
+      shadow <- names(node[[2L]])
+      sub_map <- mapping[setdiff(names(mapping), shadow)]
+      node[[3L]] <- tarshare_alpha_rename(node[[3L]], sub_map)
+      return(node)
+    }
+    if (head_sym %in% c("~")) {
+      # Inside formulas, rename only mapped input symbols (leave unmapped columns intact)
+      for (i in seq_along(node)) {
+        if (!is.null(node[[i]])) node[[i]] <- tarshare_alpha_rename(node[[i]], mapping)
+      }
+      return(node)
+    }
+    for (i in seq_along(node)) {
+      if (!is.null(node[[i]])) node[[i]] <- tarshare_alpha_rename(node[[i]], mapping)
+    }
+  } else if (is.pairlist(node) || is.expression(node)) {
+    for (i in seq_along(node)) {
+      if (!is.null(node[[i]])) node[[i]] <- tarshare_alpha_rename(node[[i]], mapping)
+    }
+  }
+  node
+}
+
+# Extract referenced namespaces from `pkg::fn` / `pkg:::fn`.
+tarshare_ast_ns_refs <- function(node) {
+  pkgs <- character()
+  walk <- function(x) {
+    if (is.call(x)) {
+      head_sym <- if (is.symbol(x[[1L]])) as.character(x[[1L]]) else ""
+      if (head_sym %in% c("::", ":::") && length(x) >= 2L) {
+        pkgs <<- c(pkgs, as.character(x[[2L]]))
+        return(invisible(NULL))
+      }
+      for (i in seq_along(x)) walk(x[[i]])
+    } else if (is.pairlist(x) || is.expression(x)) {
+      for (i in seq_along(x)) walk(x[[i]])
+    }
+  }
+  walk(node)
+  unique(pkgs)
+}
+
+# Find free global symbols in an expression using codetools safely.
+tarshare_find_free_globals <- function(expr, exclude = character()) {
+  fn <- function() NULL
+  body(fn) <- expr
+  environment(fn) <- emptyenv()
+  syms <- tryCatch(
+    codetools::findGlobals(fn, merge = TRUE),
+    error = function(e) character()
+  )
+  setdiff(syms, c(exclude, "{", "(", "<-", "=", "<<-", "->", "function", "if",
+                  "else", "for", "while", "repeat", "in", "next", "break",
+                  "return", "::", ":::", "$", "@", "~", "[", "[[", ":",
+                  "tarshare_step", "tarshare_step_retrying", "tarshare_sleep",
+                  "tarshare_wait_signal"))
+}
+
+# Look up a symbol across `env` up to baseenv, distinguishing user bindings from package namespaces.
+tarshare_lookup_binding <- function(sym, env) {
+  cur <- env
+  while (!is.null(cur) && !identical(cur, emptyenv())) {
+    if (identical(cur, baseenv())) {
+      if (exists(sym, envir = cur, inherits = FALSE)) {
+        return(list(namespace = "base"))
+      }
+      return(NULL)
+    }
+    if (isNamespace(cur)) {
+      if (exists(sym, envir = cur, inherits = FALSE)) {
+        return(list(namespace = getNamespaceName(cur)))
+      }
+    }
+    nm <- environmentName(cur)
+    if (startsWith(nm, "package:")) {
+      if (exists(sym, envir = cur, inherits = FALSE)) {
+        return(list(namespace = sub("^package:", "", nm)))
+      }
+    }
+    if (exists(sym, envir = cur, inherits = FALSE)) {
+      val <- get(sym, envir = cur, inherits = FALSE)
+      if (is.function(val)) {
+        fenv <- environment(val)
+        if (!is.null(fenv) && isNamespace(fenv)) {
+          return(list(namespace = getNamespaceName(fenv)))
+        }
+        if (is.primitive(val)) {
+          return(list(namespace = "base"))
+        }
+      }
+      return(list(namespace = NULL, value = val))
+    }
+    cur <- parent.env(cur)
+  }
+  NULL
+}
+
+# Canonical content fingerprint of any R value (files, closures, data.table, models, values).
+tarshare_fingerprint_value <- function(val, pkg_set, seen_fns) {
+  if (inherits(val, "tarshare_file")) {
+    return(list(
+      kind = "tarshare_file",
+      ids = unname(tarshare_file_ids(val)),
+      roles = names(val)
+    ))
+  }
+  if (is.function(val)) {
+    if (is.primitive(val)) {
+      pkg_set[["base"]] <- as.character(utils::packageVersion("base"))
+      return(list(kind = "primitive", def = deparse(val)))
+    }
+    fenv <- environment(val)
+    if (!is.null(fenv) && isNamespace(fenv)) {
+      pkg <- getNamespaceName(fenv)
+      pkg_set[[pkg]] <- as.character(utils::packageVersion(pkg))
+      return(list(kind = "namespace_fn", pkg = pkg, formals = deparse(formals(val))))
+    }
+    clean_fn <- tarshare_strip_srcref(val)
+    src <- paste(deparse(clean_fn, width.cutoff = 500L), collapse = "\n")
+    fid <- digest::digest(src, algo = "sha256")
+    if (exists(fid, envir = seen_fns, inherits = FALSE)) {
+      return(list(kind = "closure_ref", id = fid))
+    }
+    assign(fid, TRUE, envir = seen_fns)
+    # Capture transitive free variables of helper closure
+    c_globals <- tryCatch(codetools::findGlobals(clean_fn, merge = TRUE), error = function(e) character())
+    c_fps <- list()
+    for (g in sort(c_globals)) {
+      if (g %in% c("tarshare_step", "tarshare_step_retrying", "tarshare_sleep", "tarshare_wait_signal")) next
+      hit <- tarshare_lookup_binding(g, fenv)
+      if (is.null(hit)) next
+      if (!is.null(hit$namespace)) {
+        pkg_set[[hit$namespace]] <- as.character(utils::packageVersion(hit$namespace))
+      } else {
+        c_fps[[g]] <- tarshare_fingerprint_value(hit$value, pkg_set, seen_fns)
+      }
+    }
+    return(list(kind = "closure", id = fid, code = src, captures = c_fps))
+  }
+  # Check nested lists for tarshare_file or closures
+  if (is.list(val) && !is.data.frame(val) && !inherits(val, c("lm", "glm", "ggplot", "terms"))) {
+    has_special <- any(vapply(val, function(el) {
+      inherits(el, "tarshare_file") || is.function(el) ||
+        (is.list(el) && !is.data.frame(el))
+    }, logical(1L)))
+    if (has_special) {
+      return(list(
+        kind = "list",
+        names = names(val),
+        class = class(val),
+        items = lapply(val, tarshare_fingerprint_value, pkg_set = pkg_set, seen_fns = seen_fns)
+      ))
+    }
+  }
+  clean <- tarshare_sanitize_value(val, for_fingerprint = TRUE)
+  list(kind = "value", sha256 = digest::digest(clean, algo = "sha256"))
 }
