@@ -25,10 +25,7 @@ tarshare_spawn <- function(store, name, input = NULL, id = NULL, max_attempts = 
   tarshare_store_check(store)
   tarshare_string(name, "name")
   tarshare_string(owner, "owner")
-  if (!is.numeric(max_attempts) || length(max_attempts) != 1L || is.na(max_attempts) ||
-      max_attempts < 1) {
-    stop("max_attempts must be a positive number.", call. = FALSE)
-  }
+  max_attempts <- tarshare_count(max_attempts, "max_attempts", min = 1L)
   tarshare_assert_value(input)
   object <- tarshare_store_value(store, list(schema = 1L, format = "rds", value = input))
   key <- if (is.null(id)) {
@@ -38,7 +35,7 @@ tarshare_spawn <- function(store, name, input = NULL, id = NULL, max_attempts = 
     digest::digest(list("call", id), algo = "sha256")
   }
   tarshare_rpc(store, "spawn", list(key = key, name = name, object = object,
-                                    owner = owner, max_attempts = as.integer(max_attempts)))
+                                    owner = owner, max_attempts = max_attempts))
   key
 }
 
@@ -50,11 +47,15 @@ tarshare_spawn <- function(store, name, input = NULL, id = NULL, max_attempts = 
 #' @export
 tarshare_worker <- function(store, handlers, calls = Inf, idle = Inf) {
   tarshare_store_check(store)
-  if (!is.list(handlers) || !length(handlers) || is.null(names(handlers)) ||
-      any(!nzchar(names(handlers))) || !all(vapply(handlers, is.function, logical(1)))) {
+  handler_names <- names(handlers)
+  if (!is.list(handlers) || length(handlers) == 0L || is.null(handler_names)) {
     stop("handlers must be a named list of functions.", call. = FALSE)
   }
-  tarshare_seconds(idle, "idle")
+  if (any(!nzchar(handler_names)) || !all(vapply(handlers, is.function, logical(1)))) {
+    stop("handlers must be a named list of functions.", call. = FALSE)
+  }
+  calls <- tarshare_count(calls, "calls", min = 0L, allow_inf = TRUE)
+  tarshare_seconds(idle, "idle", allow_inf = TRUE)
   ran <- 0L
   waited <- 0
   while (ran < calls) {
@@ -101,7 +102,7 @@ tarshare_worker_call <- function(store, call, handler) {
 tarshare_await <- function(store, key, timeout = Inf) {
   tarshare_store_check(store)
   tarshare_string(key, "key")
-  tarshare_seconds(timeout, "timeout")
+  tarshare_seconds(timeout, "timeout", allow_inf = TRUE)
   start <- Sys.time()
   repeat {
     state <- tarshare_rpc(store, "call_state", list(key = key))
@@ -132,9 +133,9 @@ tarshare_calls <- function(store) {
     return(data.frame(key = character(), name = character(), state = character(),
                       attempts = integer(), max_attempts = integer(), error = character()))
   }
-  calls <- as.data.frame(calls)
-  if (is.null(calls$error)) calls$error <- NA_character_
-  calls
+  calls <- as.data.frame(calls, stringsAsFactors = FALSE)
+  calls$error <- if (is.null(calls$error)) rep(NA_character_, nrow(calls)) else as.character(calls$error)
+  calls[c("key", "name", "state", "attempts", "max_attempts", "error")]
 }
 
 #' @rdname tarshare_tasks

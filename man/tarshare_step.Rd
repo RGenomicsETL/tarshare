@@ -16,12 +16,15 @@ The value of \code{expr}, live or recorded.
 }
 \description{
 Inside a command run by \code{\link[=tarshare_run]{tarshare_run()}} or a task handler, evaluates \code{expr}
-once per \code{name} and records its value in the store. If the process dies
-and another process takes over the key, the recorded value is returned
-without evaluating \code{expr} again. Steps of one key are deleted when its
-result is published.
+once per \code{name} and records its self-contained R value in the store. If the
+process dies and another process takes over the key, the recorded value is
+returned without evaluating \code{expr} again. Steps of one key are deleted when
+its result is published.
 }
 \details{
+Do not return temporary staging paths from \code{\link[=tarshare_path]{tarshare_path()}} as step values:
+staging directories belong to the running process and vanish on crash.
+
 A step needs the lease of its key: if the lease was lost, for example to a
 cancellation, \code{tarshare_step()} signals a \code{tarshare_lease_lost} error.
 }

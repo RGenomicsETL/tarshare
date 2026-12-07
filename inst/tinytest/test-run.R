@@ -94,15 +94,14 @@ for_each_store(function(fixture) {
   writeLines("outside", outside)
   expect_error(events_of(tarshare_run(outside, store, format = "file")), "inside tarshare_path")
   expect_error(tarshare_path("x"), "running format")
-  escape <- function() tarshare_path("../escape.txt")
-  expect_error(events_of(tarshare_run(escape(), store, format = "file")), "relative")
+  expect_error(events_of(tarshare_run(tarshare_path("../escape.txt"), store, format = "file")),
+               "relative")
   if (.Platform$OS.type == "windows") return(invisible(NULL))
-  link <- function() {
+  expect_error(events_of(tarshare_run({
     out <- tarshare_path("linked.txt")
     file.symlink(outside, out)
     out
-  }
-  expect_error(events_of(tarshare_run(link(), store, format = "file")), "symbolic links")
+  }, store, format = "file")), "symbolic links")
 })
 
 # input content identity allows reuse across locations
@@ -147,10 +146,10 @@ for_each_store(function(fixture) {
   store <- fixture$store
   expect_error(events_of(tarshare_run(new.env(), store)), "self-contained")
   expect_error(events_of(tarshare_run(list(e = new.env()), store)), "self-contained")
-  expression_value <- function() as.expression(list(new.env(parent = emptyenv())))
-  call_value <- function() as.call(list(quote(identity), new.env(parent = emptyenv())))
-  expect_error(events_of(tarshare_run(expression_value(), store)), "self-contained")
-  expect_error(events_of(tarshare_run(call_value(), store)), "self-contained")
+  expect_error(events_of(tarshare_run(as.expression(list(new.env(parent = emptyenv()))), store)),
+               "self-contained")
+  expect_error(events_of(tarshare_run(as.call(list(quote(identity), new.env(parent = emptyenv()))),
+                                      store)), "self-contained")
 })
 
 # steps run once per key and are deleted at publication
@@ -176,3 +175,28 @@ for_each_store(function(fixture) {
   expect_identical(length(unique(refs$key)), 2L)
   expect_identical(length(unique(refs$object)), 1L)
 })
+
+# mirrored file results canonicalize by object ID across distinct client mirrors
+(function() {
+  fixture <- store_fixture()
+  on.exit(store_cleanup(fixture))
+  a <- fixture$store
+  b <- client_of(fixture, "mirror-b")
+  on.exit(tarshare_disconnect(b), add = TRUE, after = FALSE)
+  produce <- function() {
+    out <- tarshare_path("data.txt")
+    writeLines(c("alpha", "beta"), out)
+    out
+  }
+  path_a <- events_of(tarshare_run(produce(), a, format = "file"))$value
+  path_b <- events_of(tarshare_run(produce(), b, format = "file"))$value
+  expect_false(identical(path_a, path_b))
+  upstream <- path_a
+  first <- events_of(tarshare_run(paste(readLines(upstream), collapse = ","), a))
+  expect_identical(first$events, "compute")
+  expect_identical(first$value, "alpha,beta")
+  upstream <- path_b
+  second <- events_of(tarshare_run(paste(readLines(upstream), collapse = ","), b))
+  expect_identical(second$events, "hit")
+  expect_identical(second$value, "alpha,beta")
+})()

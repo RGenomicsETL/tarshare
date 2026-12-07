@@ -3,9 +3,10 @@
 tarshare_identity <- function(command, envir, context = list(), seed = 0L,
                             packages = character()) {
   if (!is.environment(envir)) stop("`envir` must be an environment.", call. = FALSE)
-  if (!is.numeric(seed) || length(seed) != 1L || is.na(seed) ||
-      !is.finite(seed) || seed < 0 || seed > .Machine$integer.max ||
-      seed != trunc(seed)) {
+  if (!is.numeric(seed) || length(seed) != 1L || !is.finite(seed)) {
+    stop("`seed` must be a single nonnegative R integer.", call. = FALSE)
+  }
+  if (seed < 0 || seed > .Machine$integer.max || seed != trunc(seed)) {
     stop("`seed` must be a single nonnegative R integer.", call. = FALSE)
   }
   if (!is.character(packages) || anyNA(packages) || any(!nzchar(packages))) {
@@ -20,23 +21,17 @@ tarshare_identity <- function(command, envir, context = list(), seed = 0L,
   # Record direct references explicitly, but do not walk namespace internals.
   scan_qualified <- function(x) {
     if (missing(x)) return(invisible(NULL))
-    if (is.call(x) && length(x) == 3L && is.symbol(x[[1L]]) &&
-        as.character(x[[1L]]) %in% c("::", ":::")) {
-      pkg <- x[[2L]]
-      member <- x[[3L]]
-      if ((is.symbol(pkg) || is.character(pkg)) && length(pkg) == 1L &&
-          (is.symbol(member) || is.character(member)) && length(member) == 1L) {
-        pkg <- as.character(pkg)
-        member <- as.character(member)
-        token <- paste(pkg, as.character(x[[1L]]), member, sep = "")
+    op <- if (is.call(x) && length(x) == 3L && is.symbol(x[[1L]])) as.character(x[[1L]]) else ""
+    if (op %in% c("::", ":::")) {
+      pkg <- tarshare_symbol_name(x[[2L]])
+      member <- tarshare_symbol_name(x[[3L]])
+      if (!is.null(pkg) && !is.null(member)) {
+        token <- paste0(pkg, op, member)
         used_packages <<- unique(c(used_packages, pkg))
-        qualified[[token]] <<- list(package = pkg, member = member,
-                                    exported = identical(x[[1L]], quote(`::`)))
+        qualified[[token]] <<- list(package = pkg, member = member, exported = identical(op, "::"))
       }
     }
-    if (is.call(x) || is.pairlist(x) || is.expression(x) || is.list(x)) {
-      invisible(lapply(as.list.default(x), scan_qualified))
-    }
+    if (tarshare_is_container(x)) invisible(lapply(as.list.default(x), scan_qualified))
     invisible(NULL)
   }
 
@@ -69,7 +64,7 @@ tarshare_identity <- function(command, envir, context = list(), seed = 0L,
   attributes_snapshot <- function(x, ast = FALSE) {
     attrs <- attributes(x)
     if (ast) attrs[c("srcref", "wholeSrcref", "srcfile", "source")] <- NULL
-    if (!length(attrs)) return(NULL)
+    if (length(attrs) == 0L) return(NULL)
     lapply(attrs, snapshot)
   }
 
@@ -79,7 +74,7 @@ tarshare_identity <- function(command, envir, context = list(), seed = 0L,
                   attributes = attributes_snapshot(fun, ast = TRUE)))
     }
     ancestor <- which(vapply(stack, identical, logical(1L), y = fun))
-    if (length(ancestor)) return(list(type = "function_reference", depth = ancestor[[1L]]))
+    if (length(ancestor) > 0L) return(list(type = "function_reference", depth = ancestor[[1L]]))
     stack[[length(stack) + 1L]] <<- fun
     on.exit(stack[[length(stack)]] <<- NULL, add = TRUE)
     env <- environment(fun)
@@ -100,26 +95,15 @@ tarshare_identity <- function(command, envir, context = list(), seed = 0L,
   snapshot <- function(x, ast = FALSE) {
     if (missing(x)) return(list(type = "missing_argument"))
     type <- typeof(x)
-    if (is.environment(x) || type %in% c("externalptr", "weakref") ||
-        inherits(x, "connection")) {
+    if (tarshare_is_live(x)) {
       stop("Cannot fingerprint live environments, external pointers or connections; ",
            "supply an immutable value or explicit context instead.", call. = FALSE)
     }
     if (is.function(x)) return(function_snapshot(x))
-    if (inherits(x, "tarshare_file")) {
-      ids <- attr(x, "tarshare_id", exact = TRUE)
-      if (!is.character(x) || !is.character(ids) || length(ids) != length(x) ||
-          anyNA(ids) || any(!nzchar(ids))) {
-        stop("Invalid tarshare_file content identity.", call. = FALSE)
-      }
-      attrs <- attributes(x)
-      attrs$tarshare_id <- NULL
-      return(list(type = "tarshare_file", ids = snapshot(ids),
-                  attributes = snapshot(attrs)))
-    }
+    if (inherits(x, "tarshare_file")) return(file_snapshot(x))
     if (is.null(x)) return(list(type = "NULL"))
     if (is.symbol(x)) return(list(type = "symbol", name = as.character(x)))
-    if (is.call(x) || is.pairlist(x) || is.expression(x) || is.list(x)) {
+    if (tarshare_is_container(x)) {
       return(list(type = type, s4 = isS4(x),
                   values = lapply(as.list.default(x), snapshot, ast = ast),
                   attributes = attributes_snapshot(x, ast = ast)))
@@ -137,6 +121,16 @@ tarshare_identity <- function(command, envir, context = list(), seed = 0L,
                   attributes = attributes_snapshot(x, ast = ast)))
     }
     stop("Unsupported value type in computation identity: ", type, call. = FALSE)
+  }
+
+  file_snapshot <- function(x) {
+    ids <- tarshare_file_ids(x)
+    if (!is.character(x) || anyNA(ids) || any(!nzchar(ids))) {
+      stop("Invalid tarshare_file content identity.", call. = FALSE)
+    }
+    attrs <- attributes(x)
+    attrs$tarshare_id <- NULL
+    list(type = "tarshare_file", ids = snapshot(ids), attributes = snapshot(attrs))
   }
 
   thunk <- function() NULL
@@ -177,17 +171,21 @@ tarshare_identity <- function(command, envir, context = list(), seed = 0L,
   list(key = key, seed = as.integer(unsigned %% .Machine$integer.max + 1))
 }
 
-# A path to a file result names an immutable, content-addressed object, so its
-# identity is the object id and the path within the bundle, not where the cache
-# or a store mirror is mounted on this host. Only paths inside a directory that
-# is laid out as a tarshare cache, with the object present, are rewritten.
+tarshare_symbol_name <- function(x) {
+  if ((is.symbol(x) || is.character(x)) && length(x) == 1L) as.character(x) else NULL
+}
+
+# A path to a mirrored file result names an immutable, content-addressed object,
+# so its identity is the object ID and relative path within the bundle rather
+# than the client's mirror location.
 tarshare_canonical_paths <- function(x) {
-  pattern <- "^(.+)/objects/([a-f0-9]{64})/files(/.*)?$"
+  pattern <- "^(.+)/([a-f0-9]{64})/files(/.*)?$"
   for (i in which(!is.na(x) & grepl(pattern, x))) {
     root <- sub(pattern, "\\1", x[[i]])
     id <- sub(pattern, "\\2", x[[i]])
-    if (dir.exists(file.path(root, "actions")) && dir.exists(file.path(root, "locks")) &&
-        file.exists(file.path(root, "objects", id, "complete"))) {
+    entry <- file.path(root, id)
+    if (file.exists(file.path(entry, ".complete")) &&
+        file.exists(file.path(entry, "record.rds"))) {
       x[[i]] <- paste0("tarshare-object:", id, sub(pattern, "\\3", x[[i]]))
     }
   }
@@ -199,12 +197,12 @@ tarshare_canonical_paths <- function(x) {
 tarshare_package_records <- function(packages, required = character()) {
   records <- list()
   pending <- unique(packages)
-  while (length(pending)) {
+  while (length(pending) > 0L) {
     pkg <- sort(pending, method = "radix")[[1L]]
     pending <- setdiff(pending, pkg)
     if (pkg %in% names(records) || identical(pkg, "R")) next
     path <- find.package(pkg, quiet = TRUE)
-    if (!length(path)) {
+    if (length(path) == 0L) {
       if (pkg %in% required) stop("Required package is not installed: ", pkg, call. = FALSE)
       records[[pkg]] <- list(available = FALSE)
       next

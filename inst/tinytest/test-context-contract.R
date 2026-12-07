@@ -1,6 +1,6 @@
 library(tarshare)
 
-# The original undeclared-state counterexample remains covered.
+# Undeclared options are outside the key; declared options change it.
 (function() {
   root <- tempfile("tarshare-context-")
   on.exit(unlink(root, recursive = TRUE))
@@ -33,7 +33,7 @@ library(tarshare)
   expect_identical(length(unique(refs$object)), 1L)
 })()
 
-# Context is now eager even when the command reads ambient state directly.
+# Context is resolved when the target is declared, even when the command reads ambient state.
 (function() {
   root <- tempfile("tarshare-eager-")
   dir.create(root)

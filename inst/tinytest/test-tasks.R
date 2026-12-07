@@ -27,6 +27,10 @@ for_each_store(function(fixture) {
   calls <- tarshare_calls(store)
   expect_identical(calls$state[calls$key == a], "queued")
   expect_identical(calls$state[calls$key == b], "completed")
+  expect_true(is.character(calls$error))
+  refs <- tarshare_references(store)
+  expect_true(is.character(refs$object))
+  expect_true(is.character(refs$format))
   expect_identical(tarshare_await(store, b), "b")
 })
 
@@ -68,7 +72,27 @@ for_each_store(function(fixture) {
   expect_error(tarshare_await(store, strrep("0", 64L)), class = "tarshare_task_failed")
   expect_error(tarshare_await(store, tarshare_spawn(store, "slow", 1), timeout = 0.1),
                class = "tarshare_timeout")
+  expect_error(tarshare_spawn(store, "bad", 1, max_attempts = Inf), "integer")
+  expect_error(tarshare_spawn(store, "bad", 1, max_attempts = 1.5), "integer")
+  expect_error(tarshare_worker(store, list(a = identity), calls = -1), "nonnegative")
+  expect_error(tarshare_worker(store, list(a = identity), calls = NA), "nonnegative")
 })
+
+# failed calls release their recorded steps for collection
+(function() {
+  fixture <- store_fixture()
+  on.exit(store_cleanup(fixture))
+  store <- fixture$store
+  key <- tarshare_spawn(store, "boom", 1, max_attempts = 1, owner = "tmp")
+  tarshare_worker(store, list(boom = function(x) {
+    tarshare_step("s1", seq_len(100))
+    stop("failed after step")
+  }), idle = 0)
+  expect_identical(DBI::dbGetQuery(fixture$server$con, "SELECT count(*) AS n FROM steps")$n, 0)
+  tarshare_release(store, "tmp")
+  tarshare_collect(store)
+  expect_identical(DBI::dbGetQuery(fixture$server$con, "SELECT count(*) AS n FROM objects")$n, 0)
+})()
 
 # a cancelled call cannot record steps or publish; the handler stops at its
 # next step

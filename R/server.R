@@ -21,8 +21,12 @@
 #' @param objects `NULL` to keep content objects in the store database, or a
 #'   [tarshare_lake()] description to keep them in a DuckLake.
 #' @param tls `NULL`, or a list with `cert_key`, the path to one PEM file which
-#'   holds the server certificate and its private key, and optionally `ca` and
-#'   `password`.
+#'   holds the server certificate and its private key, and optionally `password`.
+#'   Supply `ca` (a PEM file of trusted client certificate authorities) to
+#'   require mutual TLS from every client, and optionally `peers` (a character
+#'   vector of allowed verified peer identities such as `"tls:cn:worker"` or
+#'   `"tls:san:worker.example.org"`) to restrict which signed certificates are
+#'   admitted.
 #' @param insecure Allow plain `tcp://` on an address other than loopback.
 #' @param collect_every Seconds between automatic collections; see
 #'   [tarshare_collect()].
@@ -139,7 +143,6 @@ tarshare_stop <- function(server) {
 # attached. A database that has loaded ducknng stays open until the process
 # ends, because the ducknng runtime holds connections to it, so stopping a
 # server detaches the store file to release it.
-tarshare_client <- new.env(parent = emptyenv())
 
 #' @export
 print.tarshare_server <- function(x, ...) {
@@ -154,8 +157,16 @@ tarshare_nonce <- function() {
 tarshare_server_sql <- function(con, ...) {
   for (statement in c(...)) {
     tryCatch(DBI::dbExecute(con, statement), error = function(error) {
-      tarshare_storage_error(paste0("Store setup failed at '", statement, "': ",
-                                    conditionMessage(error)), parent = error)
+      msg <- conditionMessage(error)
+      if (grepl("Could not set lock on file", msg, fixed = TRUE)) {
+        tarshare_storage_error(
+          paste0("The store database is open in another process; ",
+                 "use tarshare_serve() to share it across processes: ", msg),
+          parent = error
+        )
+      }
+      tarshare_storage_error(paste0("Store setup failed at '", statement, "': ", msg),
+                             parent = error)
     })
   }
 }
@@ -198,20 +209,38 @@ tarshare_server_schema <- function(con, objects) {
 }
 
 tarshare_tls_config <- function(con, tls, server) {
-  if (!is.list(tls) || is.null(names(tls)) ||
-      !all(names(tls) %in% c("cert_key", "ca", "password"))) {
-    stop("tls must be a list with cert_key, ca or password.", call. = FALSE)
+  allowed <- if (server) c("cert_key", "ca", "password", "peers") else c("cert_key", "ca", "password")
+  if (!is.list(tls) || is.null(names(tls)) || !all(names(tls) %in% allowed)) {
+    stop("tls must be a named list with ", paste(allowed, collapse = ", "), ".", call. = FALSE)
   }
-  if (server && is.null(tls$cert_key)) {
-    stop("A TLS server needs tls$cert_key.", call. = FALSE)
-  }
+  if (server && is.null(tls$cert_key)) stop("A TLS server needs tls$cert_key.", call. = FALSE)
   if (!server && is.null(tls$ca)) stop("A TLS client needs tls$ca.", call. = FALSE)
-  paths <- unlist(tls[intersect(names(tls), c("cert_key", "ca"))])
+  if (!is.null(tls$peers)) {
+    if (is.null(tls$ca)) stop("tls$peers requires tls$ca for mutual TLS.", call. = FALSE)
+    if (!is.character(tls$peers) || anyNA(tls$peers) || any(!nzchar(tls$peers))) {
+      stop("tls$peers must be a character vector of nonempty peer identities.", call. = FALSE)
+    }
+  }
+  paths <- unlist(tls[intersect(names(tls), c("cert_key", "ca"))], use.names = FALSE)
   if (any(!file.exists(paths))) stop("TLS files must exist.", call. = FALSE)
-  id <- DBI::dbGetQuery(con, "SELECT ducknng_tls_config_from_files(?, ?, ?, 0) AS id",
+  # Client mode 0 verifies the server against ca; server mode 2 requires a
+  # client certificate signed by ca (mutual TLS).
+  auth_mode <- if (server && !is.null(tls$ca)) 2L else 0L
+  id <- DBI::dbGetQuery(con, "SELECT ducknng_tls_config_from_files(?, ?, ?, ?) AS id",
     params = list(if (is.null(tls$cert_key)) "" else normalizePath(tls$cert_key),
                   if (is.null(tls$ca)) "" else normalizePath(tls$ca),
-                  if (is.null(tls$password)) "" else tls$password))$id
+                  if (is.null(tls$password)) "" else tls$password,
+                  auth_mode))$id
+  if (server && !is.null(tls$peers)) {
+    peers_json <- as.character(jsonlite::toJSON(as.character(tls$peers), auto_unbox = FALSE))
+    ok <- DBI::dbGetQuery(
+      con,
+      sprintf("SELECT ducknng_set_tls_peer_allowlist(%s::UBIGINT, ?) AS ok",
+              format(id, scientific = FALSE)),
+      params = list(peers_json)
+    )$ok
+    if (!isTRUE(ok)) tarshare_storage_error("Could not configure TLS peer allowlist.")
+  }
   id
 }
 
@@ -284,6 +313,8 @@ tarshare_verbs <- function(service, objects, lake) {
     step_begin = paste(lease, "
       SELECT to_json({object: (SELECT object FROM steps WHERE key = @key AND name = @name)});"),
     step_record = paste(open, present, "
+      SELECT error('tarshare_lease_lost: The key is already published: ' || @key)
+        WHERE EXISTS (SELECT 1 FROM results WHERE key = @key);
       INSERT INTO steps VALUES (@key, @name, @object) ON CONFLICT DO NOTHING;
       DELETE FROM holds WHERE pipe = {pipe} AND hash = @object;
       SELECT to_json({object: object}) FROM steps WHERE key = @key AND name = @name;"),
@@ -305,7 +336,8 @@ tarshare_verbs <- function(service, objects, lake) {
       SELECT to_json(true);",
     put_end = paste("
       SELECT error('tarshare_storage_error: Uploaded chunks do not match object ' || @hash)
-        WHERE (SELECT count(*) = (@chunks)::INTEGER AND max(seq) = (@chunks)::INTEGER - 1 AND
+        WHERE (SELECT count(*) = (@chunks)::INTEGER AND min(seq) = 0 AND
+                      max(seq) = (@chunks)::INTEGER - 1 AND
                       sha256(string_agg(sha256(bytes), '' ORDER BY seq)) = @hash
                  FROM staged WHERE pipe = {pipe} AND hash = @hash) IS NOT TRUE;",
       copy, "SELECT to_json(true);"),
@@ -352,12 +384,15 @@ tarshare_verbs <- function(service, objects, lake) {
         WHERE l.key = calls.key AND l.pipe = {pipe} AND l.attempt > calls.attempts;
       SELECT to_json({key: c.key, name: c.name, input: c.input, attempt: l.attempt})
         FROM leases l JOIN calls c USING (key)
-        WHERE l.pipe = {pipe} AND l.attempt = c.attempts AND c.state = 'queued'
+        WHERE l.pipe = {pipe} AND l.attempt IS NOT NULL AND l.attempt = c.attempts
+          AND c.state = 'queued'
         ORDER BY c.created DESC LIMIT 1;",
     fail = paste(lease, "
       UPDATE calls SET error = @error,
         state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END
         WHERE key = @key;
+      DELETE FROM steps WHERE key = @key
+        AND key IN (SELECT key FROM calls WHERE state = 'failed');
       DELETE FROM leases WHERE key = @key;
       SELECT to_json(state) FROM calls WHERE key = @key;"),
     cancel = "
@@ -385,11 +420,17 @@ tarshare_verbs <- function(service, objects, lake) {
   )
   collect <- list(
     collect_index = "
-      DELETE FROM results WHERE key NOT IN (SELECT key FROM pins);
-      DELETE FROM calls WHERE state <> 'queued' AND key NOT IN (SELECT key FROM pins);
       DELETE FROM leases WHERE pipe NOT IN {live};
       DELETE FROM staged WHERE pipe NOT IN {live};
       DELETE FROM holds WHERE pipe NOT IN {live};
+      UPDATE calls SET error = coalesce(error, 'The worker connection closed.'),
+        state = 'failed'
+        WHERE state = 'queued' AND attempts >= max_attempts
+          AND key NOT IN (SELECT key FROM leases);
+      DELETE FROM results WHERE key NOT IN (SELECT key FROM pins);
+      DELETE FROM calls WHERE state <> 'queued' AND key NOT IN (SELECT key FROM pins);
+      DELETE FROM steps WHERE key IN (SELECT key FROM results)
+        OR key IN (SELECT key FROM calls WHERE state IN ('failed', 'cancelled'));
       SELECT to_json(true);",
     collect_objects = paste0(
       "DELETE FROM {objects} WHERE hash NOT IN (", referenced, ");
@@ -409,6 +450,9 @@ tarshare_verbs <- function(service, objects, lake) {
       state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE state END
       WHERE key IN (SELECT key FROM leases WHERE pipe = {pipe} AND attempt IS NOT NULL)
         AND state = 'queued';
+    DELETE FROM steps WHERE key IN (
+      SELECT key FROM leases WHERE pipe = {pipe} AND attempt IS NOT NULL
+    ) AND key IN (SELECT key FROM calls WHERE state = 'failed');
     DELETE FROM leases WHERE pipe = {pipe};
     DELETE FROM staged WHERE pipe = {pipe};
     DELETE FROM holds WHERE pipe = {pipe};"

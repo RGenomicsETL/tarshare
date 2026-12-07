@@ -55,7 +55,7 @@ tarshare_file_new <- function(path, id) {
 c.tarshare_file <- function(..., recursive = FALSE, use.names = TRUE) {
   inputs <- list(...)
   paths <- lapply(inputs, function(x) {
-    if (is.null(x) || (is.character(x) && !length(x))) return(character())
+    if (is.null(x) || (is.character(x) && length(x) == 0L)) return(character())
     if (!inherits(x, "tarshare_file")) {
       stop("Combine only tarshare_file() descriptors; identify every input path.",
            call. = FALSE)

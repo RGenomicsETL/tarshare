@@ -141,4 +141,78 @@ if (nzchar(Sys.which("openssl"))) (function() {
                             mirror = file.path(root, "plain"), timeout = 2)
   on.exit(tarshare_disconnect(plain), add = TRUE, after = FALSE)
   expect_error(suppressMessages(tarshare_run(1 + 1, plain)), class = "tarshare_transport_error")
+
+  # mutual TLS requires a client certificate signed by tls$ca, and tls$peers
+  # restricts admitted peer identities
+  make_client_cert <- function(cn, ca_name) {
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", paste0("/CN=", cn),
+            "-keyout", pem(paste0(cn, ".key")), "-out", pem(paste0(cn, ".csr")))
+    openssl("x509", "-req", "-in", pem(paste0(cn, ".csr")),
+            "-CA", pem(paste0(ca_name, ".pem")), "-CAkey", pem(paste0(ca_name, ".key")),
+            "-CAcreateserial", "-days", "2", "-out", pem(paste0(cn, ".pem")))
+    out <- pem(paste0(cn, "-key.pem"))
+    writeLines(c(readLines(pem(paste0(cn, ".pem"))), readLines(pem(paste0(cn, ".key")))), out)
+    out
+  }
+  worker_a <- make_client_cert("worker-a", "ca")
+  worker_b <- make_client_cert("worker-b", "ca")
+  rogue <- make_client_cert("rogue", "other-ca")
+
+  mtls_server <- tarshare_serve(
+    file.path(root, "mtls-store"), url = "tls+tcp://127.0.0.1:0",
+    tls = list(cert_key = pem("server-key.pem"), ca = pem("ca.pem"))
+  )
+  on.exit(tarshare_stop(mtls_server), add = TRUE, after = FALSE)
+  authed <- tarshare_connect(
+    url = mtls_server$url, mirror = file.path(root, "mtls-authed"),
+    tls = list(ca = pem("ca.pem"), cert_key = worker_a), timeout = 5
+  )
+  on.exit(tarshare_disconnect(authed), add = TRUE, after = FALSE)
+  expect_identical(suppressMessages(tarshare_run(2 + 3, authed)), 5)
+
+  anon <- tarshare_connect(
+    url = mtls_server$url, mirror = file.path(root, "mtls-anon"),
+    tls = list(ca = pem("ca.pem")), timeout = 2
+  )
+  on.exit(tarshare_disconnect(anon), add = TRUE, after = FALSE)
+  expect_error(suppressMessages(tarshare_run(2 + 3, anon)), class = "tarshare_transport_error")
+
+  wrong_ca_client <- tarshare_connect(
+    url = mtls_server$url, mirror = file.path(root, "mtls-rogue"),
+    tls = list(ca = pem("ca.pem"), cert_key = rogue), timeout = 2
+  )
+  on.exit(tarshare_disconnect(wrong_ca_client), add = TRUE, after = FALSE)
+  expect_error(suppressMessages(tarshare_run(2 + 3, wrong_ca_client)),
+               class = "tarshare_transport_error")
+
+  allow_server <- tarshare_serve(
+    file.path(root, "allow-store"), url = "tls+tcp://127.0.0.1:0",
+    tls = list(cert_key = pem("server-key.pem"), ca = pem("ca.pem"),
+               peers = "tls:cn:worker-a")
+  )
+  on.exit(tarshare_stop(allow_server), add = TRUE, after = FALSE)
+  allowed_client <- tarshare_connect(
+    url = allow_server$url, mirror = file.path(root, "allow-a"),
+    tls = list(ca = pem("ca.pem"), cert_key = worker_a), timeout = 5
+  )
+  on.exit(tarshare_disconnect(allowed_client), add = TRUE, after = FALSE)
+  expect_identical(suppressMessages(tarshare_run(4 + 5, allowed_client)), 9)
+
+  denied_client <- tarshare_connect(
+    url = allow_server$url, mirror = file.path(root, "allow-b"),
+    tls = list(ca = pem("ca.pem"), cert_key = worker_b), timeout = 2
+  )
+  on.exit(tarshare_disconnect(denied_client), add = TRUE, after = FALSE)
+  expect_error(suppressMessages(tarshare_run(4 + 5, denied_client)),
+               class = "tarshare_transport_error")
+
+  expect_error(
+    tarshare_serve(file.path(root, "bad-tls"), url = "tls+tcp://127.0.0.1:0",
+                   tls = list(cert_key = pem("server-key.pem"), peers = "tls:cn:worker-a")),
+    "requires tls\\$ca"
+  )
 })()
+
+# finite timing bounds are enforced for server timers and client RPC timeouts
+expect_error(tarshare_serve(collect_every = Inf), "finite")
+expect_error(tarshare_connect(path = tempfile(), timeout = Inf), "finite")

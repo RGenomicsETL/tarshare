@@ -27,8 +27,12 @@ result.}
 \code{\link[=tarshare_lake]{tarshare_lake()}} description to keep them in a DuckLake.}
 
 \item{tls}{\code{NULL}, or a list with \code{cert_key}, the path to one PEM file which
-holds the server certificate and its private key, and optionally \code{ca} and
-\code{password}.}
+holds the server certificate and its private key, and optionally \code{password}.
+Supply \code{ca} (a PEM file of trusted client certificate authorities) to
+require mutual TLS from every client, and optionally \code{peers} (a character
+vector of allowed verified peer identities such as \code{"tls:cn:worker"} or
+\code{"tls:san:worker.example.org"}) to restrict which signed certificates are
+admitted.}
 
 \item{insecure}{Allow plain \verb{tcp://} on an address other than loopback.}
 

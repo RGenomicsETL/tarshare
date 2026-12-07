@@ -158,8 +158,14 @@ tar_make(store = "store-2", reporter = "silent", callr_function = NULL)
 identical(tar_read(values_table, store = "store-1"), tar_read(values_table, store = "store-2"))
 ```
 
-Because the shared target has `format = "file"`, targets also watches the
-mirrored files, and the usual skipping applies while they are unchanged.
+Because the shared target has `format = "file"`, targets watches the
+mirrored files and skips the target while they are unchanged. Downstream
+`tar_shared()` computations canonicalize mirrored file paths by object ID, so
+projects with different mirror directories compute the same downstream key.
+When workers of a single pipeline do not share a mirror filesystem, set
+`repository = tarshare_repository(store)` (or another remote `targets`
+repository) and return the bundle directory or every sidecar so `targets`
+transfers the files between workers.
 
 ## Identifying input files
 

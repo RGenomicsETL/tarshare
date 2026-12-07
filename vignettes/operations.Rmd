@@ -54,23 +54,32 @@ the same directory and give clients its URL; nothing else changes.
 A `tcp://` URL is refused off the loopback interface unless
 `insecure = TRUE`. Across a network, serve on `tls+tcp://` with a PEM file
 that holds the server certificate and its private key, and give clients the
-certificate of the authority that signed it:
+certificate of the authority that signed it. Pass `ca` on the server to
+require mutual TLS from every client, and optionally `peers` to allow only
+named verified certificate identities (`tls:san:<value>` or `tls:cn:<name>`):
 
 ```r
 server <- tarshare_serve(
   "/srv/tarshare", url = "tls+tcp://0.0.0.0:7400",
-  tls = list(cert_key = "/etc/tarshare/server-cert-key.pem")
+  tls = list(
+    cert_key = "/etc/tarshare/server-cert-key.pem",
+    ca = "/etc/tarshare/ca.pem",
+    peers = c("tls:cn:worker-1", "tls:cn:worker-2")
+  )
 )
 store <- tarshare_connect(
   url = "tls+tcp://store.example.org:7400",
-  tls = list(ca = "/etc/tarshare/ca.pem")
+  tls = list(
+    ca = "/etc/tarshare/ca.pem",
+    cert_key = "/etc/tarshare/worker-1-cert-key.pem"
+  )
 )
 ```
 
-Clients refuse a server whose certificate their authority did not sign. The
-server does not authenticate clients: anyone who can reach the port can
-read results, publish results and queue calls, and reading a result
-deserializes an R object. Restrict the port to trusted hosts.
+Clients refuse a server whose certificate their authority did not sign, and a
+mutual-TLS server rejects clients without an admitted certificate during the
+TLS handshake. Any admitted writer can publish R values that readers
+deserialize, so grant certificates only to trusted clients.
 
 ## Where state lives
 

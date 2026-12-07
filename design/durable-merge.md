@@ -1,264 +1,181 @@
-# Durable targets with durable execution
+# Durable targets and durable execution
 
-tarshare absorbs CanardAbsurd. There is one shape: a server owns all state and
-clients connect to it. The server is a DuckDB database with ducknng as its only
-front door; clients reach it through Rducknng. A store given by a path runs
-the same server inside the client process on an `inproc://` URL, so a laptop
-and a cluster run the same protocol.
+tarshare uses one store architecture for both single-process and cluster runs:
+a DuckDB database served over NNG by the `ducknng` extension, reached by
+clients through `Rducknng`. A store given by `path` starts the same server
+inside the client process on an `inproc://` URL, so local and remote stores
+speak the same protocol.
 
 ## Model
 
-One record, the **call**, in the sense of a Resonate durable promise. Its key
-is the computation key from `identity.R` for `tarshare_run()` and
-`tar_shared()`, or a key from the handler and input, or a chosen `id`, for a
-task call.
+The central record is a **call** (a durable promise keyed by computation
+identity). Its key is the computation key from `R/identity.R` for
+`tarshare_run()` and `tar_shared()`, or a key derived from handler and input
+(or an explicit `id`) for a task call.
 
 A key is in one of two states:
 
-- **open**: it may have a lease and step records;
-- **published**: it has a result, and no lease and no step records.
+- **open**: it may hold a lease and step records;
+- **published**: it has a result, and no lease or step records.
 
-Collection returns an unpinned published key to open.
+Collection deletes unpinned published results, returning those keys to open.
 
 Three rules carry the design:
 
 1. **Put-if-absent decides.** The first step record wins and the first
-   published result wins; every later writer is handed the winner. Correctness
+   published result wins; every later writer receives the winner. Correctness
    rests on this alone.
-2. **The lease only saves work.** It is single-flight, bound to the holder's
-   connection, and gone when that connection closes. A client that lost its
-   lease may finish and publish; it cannot start a step. A cancelled call can
-   do neither.
-3. **Readers pin.** A lookup that finds a result pins it for the reader's
-   owner in the same transaction, and collection removes only what no owner
-   pins or holds. Collection needs no quiet period.
+2. **The lease only avoids duplicate work.** It is single-flight, bound to the
+   holder's connection, and dropped when that connection closes. Starting a
+   step (`step_begin`) requires the lease; a cancelled call cannot record steps
+   or publish, and a key that is already published rejects late `step_record`
+   writes.
+3. **Readers pin.** Every lookup that finds a published result pins it for the
+   reader's owner in the same transaction, and collection removes only what no
+   owner pins or active connection holds. Collection requires no quiet period.
 
-A step is a side effect whose value is recorded. R cannot suspend a function,
-so resuming a call runs its body again and each recorded step returns its
-value instead of running. A crash between an effect and its record repeats the
-effect: effects happen at least once, records exactly once.
+A step is a side effect whose self-contained R value is recorded. Because R
+cannot suspend and resume a call frame, resuming a key re-runs the command and
+replays each recorded step from the store. A crash between an effect and its
+record repeats the effect: effects happen at least once, recorded values
+exactly once.
 
 ## Verbs
 
-Each verb is a SQL method registered with ducknng as `tarshare_<verb>`, built
-by `tarshare_verbs()` in `R/server.R`. A method may hold several statements;
-ducknng runs them in one transaction, and an `error()` in any of them rolls
-the whole verb back. The request is one JSON parameter. The `query` family is
-unregistered, so a client can run nothing else.
+Each verb is a SQL method registered with `ducknng` as `tarshare_<verb>` in
+`tarshare_verbs()` (`R/server.R`). Each method runs in one transaction and
+binds the request JSON as `$1` (`@field` reads one JSON field) and an optional
+raw body as `$2`. An `error()` in any statement rolls back the verb. The
+`query` method family is unregistered, so clients cannot execute arbitrary SQL.
 
 | Verb | Effect |
 |---|---|
 | `claim` | Published: pin and return the result. Open and unleased: take the lease. Otherwise: busy |
-| `lookup` | Published: pin and return the result. Never takes the lease |
-| `abandon` | Drop this connection's lease on a key after the command failed |
-| `step_begin` | Lease holder only. Return the recorded object, or nothing |
-| `step_record` | Put-if-absent on a committed object; return the winner |
-| `have` | Hold an object for this connection if the store has it |
-| `put`, `put_end`, `put_hold` | Upload one chunk as raw bytes; verify the chunks against the object ID and commit the object; hold it for this connection |
-| `stat`, `get` | Number of chunks of an object; one chunk as raw bytes |
-| `publish` | Put-if-absent on a committed object; pin; close the call (its lease and step records go) |
-| `retain`, `release`, `references` | Add, drop and list pins |
-| `spawn` | Queue a call with its committed input; pin it for the spawner |
-| `take` | Lease the oldest queued call with a known handler and count the attempt |
-| `fail` | Lease holder only. Record the error; queue the call again or mark it failed |
-| `cancel` | Mark a queued call cancelled; drop its lease and step records |
-| `call_state`, `calls` | One call's state and result; every call |
-| `collect_index`, `collect_objects`, `collect_files` | Collection, one database each |
+| `lookup` | Published: pin and return the result without taking a lease |
+| `abandon` | Drop this connection's lease on a key after a failed run |
+| `step_begin` | Lease holder only. Return the recorded step object, or nothing |
+| `step_record` | Reject cancelled or already-published keys; put-if-absent on a committed object; return the winner |
+| `have` | Hold an existing object for this connection |
+| `put`, `put_end`, `put_hold` | Stage one raw-byte chunk; verify contiguous `0..chunks-1` chunks and SHA-256 against the object ID and commit; hold it for this connection |
+| `stat`, `get` | Chunk count of an object; one chunk returned as raw bytes |
+| `publish` | Reject cancelled calls; put-if-absent on a committed object; pin; mark call completed and drop lease and step records |
+| `retain`, `release`, `references` | Add, drop and list owner pins |
+| `spawn` | Queue a call with its committed input and pin it for the spawner |
+| `take` | Lease the oldest queued call matching the worker's handlers and increment `attempts` |
+| `fail` | Lease holder only. Record the error, re-queue or mark `failed`, drop steps on terminal failure and drop lease |
+| `cancel` | Mark a queued call `cancelled` and drop its lease and step records |
+| `call_state`, `calls` | State and result of one call, or all calls |
+| `collect_index`, `collect_objects`, `collect_files` | Garbage collection, one database per verb |
 
-`ducknng_request_subject()` gives each verb the caller's pipe. A pipe-close
-hook drops that pipe's leases, uploads and holds, and counts an attempt
-against a call whose worker it was. Timer hooks run the three collection
-verbs. A server that starts clears every lease, upload and hold.
+`ducknng_request_subject()` supplies the caller's `pipe_id` inside each verb.
+A pipe-close hook deletes that pipe's leases, staged chunks and holds, marks
+calls that exhausted `max_attempts` as `failed`, and deletes their steps.
+Timer hooks run the three collection verbs periodically. Server startup clears
+the connection-scoped tables `leases`, `staged` and `holds`.
 
-Await is a client loop over `call_state`, and `tarshare_run()` waits for a
-busy key by claiming again: ducknng has no change notification yet.
+`tarshare_await()` polls `call_state`, and `tarshare_run()` polls `claim`
+while a key is busy.
 
 ## Execution
 
 Workers pull. A worker is any R process that connects, takes a call and runs
-it; `tar_make()` is a worker for its own targets. The server runs no R, so it
-needs no R handlers and no supervision of R processes: whatever starts workers
-(a scheduler array, systemd, mirai daemons) keeps their number.
-
-Server-invoked handlers through Rducks stay possible as one more kind of
-worker. A probe on DuckDB R 2.0.1 showed a ducknng method calling an Rducks UDF
-under the `ipc` plan in 0.02 s, failing under the in-process plan, and a
-killed `ipc` worker not being replaced. They are not part of the core.
+it; `tar_make()` acts as a worker for its own targets. The server runs no R
+code and supervises no worker processes; external schedulers, `systemd`, or
+worker pools manage worker count and restarts.
 
 ## Storage
 
-The server holds two databases with different jobs:
+The server separates the index from object bytes:
 
-- **The index** is the DuckDB file `tarshare.duckdb` in the store
-  directory: `results`, `pins`, `steps`, `calls`, and the connection-bound
-  tables `leases`, `staged` and `holds`, which are recreated empty at start.
-  It is small, needs primary keys for put-if-absent, and changes on every
-  verb.
-- **The objects** are a table `objects(chunk, hash, seq, bytes)` whose location is
-  the operator's choice: the same DuckDB file, or a
-  [DuckLake](https://ducklake.select/) whose Parquet files sit on a local
-  path or in a bucket.
+- **The index** (`tarshare.duckdb`) holds `results`, `pins`, `steps`, `calls`,
+  and the connection-scoped tables `leases`, `staged` and `holds` (recreated
+  empty at server start).
+- **The objects** live in `objects(chunk, hash, seq, bytes)`, either in
+  `tarshare.duckdb` or in a [DuckLake](https://ducklake.select/) backed by a
+  directory or an object store (`s3://`).
 
-An object is a byte stream in chunks of at most 8 MiB. A chunk travels as raw
-bytes after the JSON fields of its request, or as the whole reply. Its ID is the
-SHA-256 of the concatenated hexadecimal SHA-256 of its chunks, which the
-server recomputes before it commits. A value is serialized into one object;
-a file bundle is the serialized record followed by the bytes of its files.
-Clients unpack an object into a mirror directory once and check it there.
+An object is a byte stream in chunks of at most 8 MiB, sent as raw bytes in
+`put` requests and returned as raw bytes in `get` replies. Its ID is the
+SHA-256 of the concatenated hexadecimal SHA-256 digests of its chunks, verified
+by the server in `put_end` before committing. A value is serialized into one
+object; a file bundle is the serialized record followed by the bytes of its
+files. Clients unpack each object once into a mirror directory and verify its
+contents there; mirrored file paths canonicalize by object ID in `R/identity.R`
+so downstream `tar_shared()` keys are independent of mirror location.
 
-A DuckDB transaction writes to one database, so an object and the key that
-names it cannot commit together when they are in different databases. The
-verbs order the writes instead, which is the order the specification already
-uses: `put_end` commits the object to its database, `put_hold` then holds it
-in the index for the uploading connection, and only then may `publish`,
-`step_record` or `spawn` name it. Collection deletes index rows before it
-deletes the objects nobody names or holds. A crash between the two leaves an
-unnamed object, which the next collection removes. The service is serial.
+Because a DuckDB transaction writes to one database at a time, cross-database
+verbs order writes safely: `put_end` commits the object, `put_hold` holds it in
+the index for the uploading connection, and only then may `publish`,
+`step_record` or `spawn` reference it. Collection deletes index rows before
+unreferenced objects (`collect_index`, `collect_objects`, `collect_files`). A
+crash between steps leaves at most an unreferenced object that the next
+collection reclaims.
 
-Probe, DuckDB 1.5.6 with the `ducklake` and `httpfs` extensions against a
-local MinIO: a 1 GiB object in 8 MiB chunks was written to `s3://` in 5.4 s and
-read back in 2.0 s (3.4 s and 0.3 s on local disk; 4.2 s for a plain DuckDB
-table). Delete, `ducklake_expire_snapshots()` and
-`ducklake_cleanup_old_files()` removed the Parquet file; `collect_files` runs
-both. DuckLake rejects `PRIMARY KEY`, refuses a transaction that also writes
-another database, including its own catalog file, and cannot keep its catalog
-file in a bucket. Small inserts stay inline in the catalog unless
-`data_inlining_row_limit` is 0, which the server sets.
-
-Put-if-absent does not need a primary key. In a DuckLake,
-`MERGE INTO ... WHEN NOT MATCHED THEN INSERT` keeps the first row, and when two
-processes race on one key through a shared catalog, one commit fails and one
-row remains. `INSERT ... ON CONFLICT` and `INSERT OR IGNORE` need a constraint
-and are refused. The index stays a plain DuckDB file all the same: each write
-to a DuckLake table is a snapshot, and the index changes on every verb.
-
-The DuckLake catalog can be a DuckDB file, a SQLite file, or a DuckDB served
-over Quack: `ATTACH 'ducklake:quack:host:port'` worked from two client
-processes, with the Parquet written by the client. ducknng cannot be a
-catalog, because DuckLake needs an attachable database and the C extension API
-cannot register one. A server whose index must survive the loss of its disk
-puts the catalog and the index in PostgreSQL; that is later work.
+In DuckLake mode, `data_inlining_row_limit` is set to `0` so object bytes go to
+Parquet data files rather than the catalog, `put_end` commits with
+`MERGE INTO ... WHEN NOT MATCHED THEN INSERT`, and `collect_files` expires old
+snapshots and deletes orphaned Parquet files.
 
 ## Specification
 
-`design/spec/TarshareStore.tla` models the verbs above with crashes, dropped
-connections, server restarts and collection running at any time. Run it with
+`design/spec/TarshareStore.tla` models the core verbs under crashes, dropped
+connections, server restarts and concurrent garbage collection. Run it with
 `TLA2TOOLS=/path/to/tla2tools.jar sh design/spec/check.sh`.
 
 | Property | Meaning |
 |---|---|
-| `ActionsHaveObjects` | A published key always has complete bytes behind it |
+| `ActionsHaveObjects` | A published key always has a committed object |
 | `PinsHold` | Nothing pinned is collected |
 | `FetchSafe` | A reader sent to download an object finds it |
-| `OneResult` | Every consumer of a key holding a pin delivered the same result |
+| `OneResult` | Every pinned consumer of a key delivers the same result |
 | `LeaseOnLiveConnection` | A lease belongs to a live connection |
-| `SingleFlight` | A key is computed again only after a lease was lost or its result collected |
+| `SingleFlight` | A key is recomputed only after a lease drop or collection |
 | `OpenOrPublished` | A published key has no lease and no step records |
 | `StepAgreement` | A step record never changes under the lease holder |
-| `EffectOnce` | A step's effect repeats only after a lease was lost before the record, or after collection |
-| `Completes` | Every worker that does not crash returns a result |
+| `EffectOnce` | A step effect repeats only after a lease drop before recording or after collection |
+| `Completes` | Every non-crashing worker returns a result |
 | `AwaitersServed` | An awaiter whose key stays published fetches it |
 
-TLC 1.8.0 finds no error in two configurations, each with two keys, two
-possible values, one connection drop or restart and one collection:
-
-| Configuration | Distinct states |
-|---|---|
-| `TarshareStore.cfg`: three workers | 16,670,168 |
-| `TarshareAwait.cfg`: two workers and one awaiter | 1,573,308 |
-
-`check.sh` also seeds seven bugs and confirms that each is caught:
-
-| Seeded bug | Caught by |
-|---|---|
-| A hit that does not pin | `FetchSafe` |
-| Publication that overwrites | `OneResult` |
-| Publication without the committed-object check | `ActionsHaveObjects` |
-| A crashed client keeping its lease | `Completes` |
-| A step record that overwrites | `StepAgreement` |
-| A recorded step run again instead of replayed | `EffectOnce` |
-| A step started without the lease | `EffectOnce` |
-
-The model is at the level of verbs: bytes, chunking, hashing, sleeping calls
-and queues are outside it.
-
-`inst/tinytest/test-properties.R` checks each safety property against a
-served store with client processes that are killed at chosen points; the
-task, restart and retention tests cover the rest.
+`inst/tinytest/test-properties.R` exercises these safety properties against a
+served store with child processes killed at chosen points.
 
 ## ducknng primitives
 
-| Primitive | Use |
+| Primitive | Function |
 |---|---|
-| A registered method runs fixed SQL in one transaction | `ducknng_register_sql_method()`, `ducknng_unregister_family()` |
-| Caller's pipe in SQL | `ducknng_request_subject()`, `ducknng_list_pipes()` |
-| SQL when an admitted pipe closes | `ducknng_register_pipe_close_hook()` |
-| SQL every N ms | `ducknng_register_timer_hook()` |
-| TLS from PEM files | `ducknng_tls_config_from_files()` |
-| Change notification, so clients subscribe instead of polling | Not in ducknng |
+| Transactional SQL RPC methods | `ducknng_register_sql_method()`, `ducknng_unregister_family()` |
+| Per-method frame limits | `ducknng_set_method_limits()` |
+| Caller pipe identity | `ducknng_request_subject()`, `ducknng_list_pipes()` |
+| Pipe-close cleanup hook | `ducknng_register_pipe_close_hook()` |
+| Periodic collection hook | `ducknng_register_timer_hook()` |
+| TLS, mutual TLS and peer allowlists | `ducknng_tls_config_from_files()`, `ducknng_set_tls_peer_allowlist()` |
 
-## Names
+## Trade-offs and operational notes
 
-Every exported function carries the `tarshare_` prefix, except the target
-factories `tar_shared()` and `tar_shared_raw()`, which keep the `tar_` prefix
-that target factories share across the targets ecosystem. Users of
-CanardAbsurd and of tarshare 0.1 find their functions here:
-
-| CanardAbsurd or tarshare 0.1 | tarshare |
-|---|---|
-| `shared_serve()`, `ca_serve()` | `tarshare_serve()`, `tarshare_stop()` |
-| `shared_cache()`, `ca_open()`, `ca_connect()` | `tarshare_connect()` |
-| `ca_close()` | `tarshare_disconnect()` |
-| `shared_run()` | `tarshare_run()` |
-| `ca_step()` | `tarshare_step()` |
-| `ca_sleep()` | Not provided |
-| `ca_spawn()`, `ca_result()`, `ca_cancel()`, `ca_tasks()`, `ca_inspect()` | `tarshare_spawn()`, `tarshare_await()`, `tarshare_cancel()`, `tarshare_calls()` |
-| `ca_work()` | `tarshare_worker()` |
-| `shared_context()`, `shared_file()`, `shared_file_vector()`, `shared_path()` | `tarshare_context()`, `tarshare_file()`, `tarshare_file_vector()`, `tarshare_path()` |
-| `shared_owner()`, `shared_retain()`, `shared_release()`, `shared_references()` | `tarshare_owner()`, `tarshare_retain()`, `tarshare_release()`, `tarshare_references()` |
-| `shared_repository()`, `shared_cas_*()` | `tarshare_repository()`, `tarshare_cas_*()` |
-| `shared_gc()` | `tarshare_collect()`; the server also collects on a timer |
-| `ca_coordinator_*()`, `ca_claim()`, `ca_complete()`, `ca_fail()`, `ca_heartbeat()`, `ca_run()`, `ca_process()`, `ca_runtime()` | Internal verbs |
-| `tar_shared()`, `tar_shared_raw()` | Unchanged, with `store` |
-
-## Status
-
-| Work | State |
-|---|---|
-| Server: schema and verbs as SQL methods; client over Rducknng | Built. The tests run against a served store and against `inproc://` |
-| Steps, spawn, await, workers, cancellation, attempts | Built. `ca_sleep()` is not |
-| Join with `targets` | Built. A killed `tar_make()` resumes at the recorded step from any project |
-| Objects in DuckLake on a directory or `s3://` | Built and tested against MinIO |
-| Rducknng binaries from r-universe | Linux, macOS, Windows x86_64 |
-| CanardAbsurd | Archived; its README points here |
-| Index in PostgreSQL, change notification, presigned transfer | Later |
-
-## Risks
-
-- **Object size.** Objects travel as raw bytes, 8 MiB per request. The
-  256 MiB test gated by `TARSHARE_TEST_LARGE` takes 10 s to compute and
-  upload and 3.4 s to download into a second mirror. Of the upload, ducknng
-  carries 256 MiB from R in 0.5 s; writing the chunks into the file-backed
-  `staged` table takes 5 s and copying them into `objects` another 0.6 s, so
-  every object is written to disk twice. A chunk is found through the single-column
-  primary key `chunk`; DuckDB does not use a composite key for the lookup,
-  and a scan reads every stored byte. Tens of gigabytes are not measured.
-- **Many small objects.** Each commit into a DuckLake writes a Parquet file
-  and a snapshot. Collection expires snapshots and deletes old files; the cost
-  for thousands of small results is not measured.
-- **Two schedulers.** `targets` waits on a call and the worker owns retries, so
-  the two never retry the same work.
-- **A hung worker keeps its lease** while its connection lives. There is no
-  call timeout; cancel the call or kill the worker.
-- **File results reach `targets` as paths** in the client's mirror, so workers
-  of one pipeline must use the same mirror path.
-- **A served database stays open.** A database that has loaded ducknng is
-  open until the process ends. `tarshare_stop()` detaches the store file, so
-  the file is released, and leaves a small in-memory database behind.
-- **Clients are not authenticated.** TLS authenticates the server; anyone who
-  reaches the port can publish, and reading a result deserializes it.
+- **Upload write amplification.** `put` stages 8 MiB chunks in the file-backed
+  `staged` table and `put_end` copies them into `objects` (or `lake.objects`),
+  writing object bytes twice on disk. Chunks are indexed by single-column key
+  `chunk` (`hash || '/' || seq`) for direct point lookups in `get`.
+- **Small objects in DuckLake.** Each commit into DuckLake creates a Parquet
+  file and snapshot; collection expires snapshots and removes obsolete files.
+- **Hung or hard-crashed holders.** Leases are connection-bound without
+  application-level heartbeats or lease timers, so a stuck process keeps its
+  lease until killed (or cancelled via `tarshare_cancel()` for task calls), and
+  a host that loses power without closing TCP holds its lease until OS socket
+  teardown or server restart.
+- **Local `format = "file"` targets.** With `repository = "local"`, `targets`
+  stores mirror path strings, so workers of one pipeline need a shared mirror
+  path; with `repository = tarshare_repository(store)` (or another remote
+  repository), `targets` transfers file outputs across hosts.
+- **Host database lifetime.** Stopping a server with `tarshare_stop()` detaches
+  the store and lake files immediately while leaving the in-memory host
+  database open for the lifetime of the process.
+- **Trust boundary.** Mutual TLS (`tls$ca`) and peer allowlists (`tls$peers`)
+  authenticate clients at the TLS handshake, but any admitted writer can
+  publish R values that readers `unserialize()`.
 
 ## Lineage
 
-The call model and replay come from Absurd and Resonate through CanardAbsurd.
-The key and retention come from tarshare and Nextflow's global cache.
+The call model and replay follow Absurd and Resonate. Content-addressed
+computation keys and owner-based retention follow `targets` and Nextflow's
+global cache.

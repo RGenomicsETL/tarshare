@@ -212,18 +212,24 @@ file inputs, branch context and seeds.
 ## Limits
 
 - **A store given by `path` belongs to one process at a time.** DuckDB locks
-  the database file; to share it, serve it.
-- **File results are paths in the mirror.** A `format = "file"` result is
-  handed to `targets` as a path under the client's mirror, so workers of one
-  pipeline must see that mirror at the same path.
-- **A hung holder keeps its lease.** Leases end when the connection closes,
-  not after a timeout. Kill the process, or cancel a task call with
-  `tarshare_cancel()`.
+  the database file; use `tarshare_serve()` to share a store across processes
+  or hosts.
+- **Local `format = "file"` targets pass mirror paths to `targets`.**
+  Downstream `tar_shared()` steps share keys across different client mirrors
+  automatically. Within one pipeline, ordinary downstream `tar_target()` steps
+  only see mirror paths on the host that created them when
+  `repository = "local"`; set `repository = tarshare_repository(store)` (or
+  another remote `targets` repository) to transfer files across workers that
+  do not share a filesystem.
+- **A hung holder keeps its lease.** Leases end when the client connection
+  closes, not after a timer. Kill a stuck process, or cancel a task call with
+  `tarshare_cancel()`. A remote host that loses power without closing its TCP
+  socket keeps its lease until the OS drops the socket or the server restarts.
 - **Effects run at least once.** Step values are recorded once; an effect
-  whose process dies before the record runs again.
-- **Writers are trusted.** Reading a result deserializes an R object, and the
-  server does not authenticate clients. TLS authenticates the server to its
-  clients; restrict who can reach the port.
+  whose process dies before `tarshare_step()` records it runs again.
+- **Admitted writers are trusted.** Use mutual TLS (`tls = list(cert_key = ...,
+  ca = ..., peers = ...)`) to authenticate clients and restrict who can
+  connect; any admitted writer can publish R values that readers deserialize.
 
 ## How it works
 
@@ -259,10 +265,9 @@ store](https://rgenomicsetl.github.io/tarshare/articles/operations.html).
 ## Lineage
 
 The result store follows the idea of Nextflow's global cache: a key built
-from the task, looked up before it runs. Durable steps and task calls come
-from [Absurd](https://github.com/earendil-works/absurd) and
-[Resonate](https://www.resonatehq.io/) by way of CanardAbsurd, which tarshare
-replaces.
+from the task, looked up before it runs. Durable steps and task calls follow
+[Absurd](https://github.com/earendil-works/absurd) and
+[Resonate](https://www.resonatehq.io/).
 
 ## Development
 

@@ -93,10 +93,13 @@ tarshare_with_run <- function(store, key, code) {
 #' Record a durable step
 #'
 #' Inside a command run by [tarshare_run()] or a task handler, evaluates `expr`
-#' once per `name` and records its value in the store. If the process dies
-#' and another process takes over the key, the recorded value is returned
-#' without evaluating `expr` again. Steps of one key are deleted when its
-#' result is published.
+#' once per `name` and records its self-contained R value in the store. If the
+#' process dies and another process takes over the key, the recorded value is
+#' returned without evaluating `expr` again. Steps of one key are deleted when
+#' its result is published.
+#'
+#' Do not return temporary staging paths from [tarshare_path()] as step values:
+#' staging directories belong to the running process and vanish on crash.
 #'
 #' A step needs the lease of its key: if the lease was lost, for example to a
 #' cancellation, `tarshare_step()` signals a `tarshare_lease_lost` error.
@@ -120,6 +123,7 @@ tarshare_step <- function(name, expr) {
   object <- tarshare_store_value(run$store, list(schema = 1L, format = "rds", value = value))
   winner <- tarshare_rpc(run$store, "step_record",
                          list(key = run$key, name = name, object = object))
+  if (identical(winner$object, object)) return(value)
   tarshare_fetch(run$store, winner$object)$record$value
 }
 
@@ -144,8 +148,7 @@ tarshare_compute <- function(expr, envir, seed, stage, format) {
 
 tarshare_assert_value <- function(value) {
   if (missing(value)) return(invisible(NULL))
-  if (is.environment(value) || typeof(value) %in% c("externalptr", "weakref") ||
-      inherits(value, "connection") || is.function(value)) {
+  if (tarshare_is_live(value) || is.function(value)) {
     stop("Stored values must be self-contained, not live resources or functions.",
          call. = FALSE)
   }
@@ -153,7 +156,7 @@ tarshare_assert_value <- function(value) {
     for (name in methods::slotNames(value)) {
       tarshare_assert_value(methods::slot(value, name))
     }
-  } else if (is.list(value) || is.pairlist(value) || is.expression(value) || is.call(value)) {
+  } else if (tarshare_is_container(value)) {
     invisible(lapply(as.list.default(value), tarshare_assert_value))
   }
   for (attribute in attributes(value)) {

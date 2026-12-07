@@ -25,7 +25,9 @@ tarshare_connect(
 \code{path}, or to a directory under \code{\link[tools:R_user_dir]{tools::R_user_dir()}} for a URL store.}
 
 \item{tls}{\code{NULL}, or a list with \code{ca}, the path to the PEM file of the
-certificate authority that signed the server certificate.}
+certificate authority that signed the server certificate, and optionally
+\code{cert_key} (and \code{password}) for mutual TLS when the server requires a
+client certificate.}
 
 \item{insecure}{Allow plain \verb{tcp://} to an address other than loopback.}
 

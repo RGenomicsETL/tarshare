@@ -18,7 +18,9 @@
 #' @param mirror Directory for downloaded objects. Defaults to `mirror` in
 #'   `path`, or to a directory under [tools::R_user_dir()] for a URL store.
 #' @param tls `NULL`, or a list with `ca`, the path to the PEM file of the
-#'   certificate authority that signed the server certificate.
+#'   certificate authority that signed the server certificate, and optionally
+#'   `cert_key` (and `password`) for mutual TLS when the server requires a
+#'   client certificate.
 #' @param insecure Allow plain `tcp://` to an address other than loopback.
 #' @param objects For a path store, `NULL` or a [tarshare_lake()] description.
 #' @param timeout Seconds to wait for one store reply.
@@ -85,6 +87,7 @@ print.tarshare_store <- function(x, ...) {
 }
 
 tarshare_registry <- new.env(parent = emptyenv())
+tarshare_client <- new.env(parent = emptyenv())
 
 tarshare_store_check <- function(store) {
   if (!inherits(store, "tarshare_store")) {
@@ -141,7 +144,7 @@ tarshare_live <- function(store) {
 # raw vector when `raw = TRUE`.
 tarshare_rpc <- function(store, method, fields = list(), body = NULL, raw = FALSE) {
   live <- tarshare_live(store)
-  binding <- if (length(fields)) {
+  binding <- if (length(fields) > 0L) {
     as.character(jsonlite::toJSON(fields, auto_unbox = TRUE, null = "null", digits = NA))
   } else {
     "{}"
@@ -219,12 +222,14 @@ tarshare_object_write <- function(record, root = NULL) {
   writeBin(header, output)
   for (path in file.path(root, record$bundle$files)) {
     input <- file(path, "rb")
-    repeat {
-      bytes <- readBin(input, "raw", tarshare_chunk_size)
-      if (length(bytes) == 0L) break
-      writeBin(bytes, output)
-    }
-    close(input)
+    tryCatch(
+      repeat {
+        bytes <- readBin(input, "raw", tarshare_chunk_size)
+        if (length(bytes) == 0L) break
+        writeBin(bytes, output)
+      },
+      finally = close(input)
+    )
   }
   file
 }
@@ -281,25 +286,34 @@ tarshare_download <- function(store, object, stage) {
 tarshare_object_unpack <- function(file, stage) {
   input <- file(file, "rb")
   on.exit(close(input), add = TRUE)
-  length <- strtoi(rawToChar(readBin(input, "raw", 16L)), 16L)
-  record <- unserialize(readBin(input, "raw", length))
+  header_len_bytes <- readBin(input, "raw", 16L)
+  if (length(header_len_bytes) != 16L) {
+    tarshare_storage_error("A downloaded object is truncated.")
+  }
+  header_len <- strtoi(rawToChar(header_len_bytes), 16L)
+  if (is.na(header_len) || header_len <= 0L) {
+    tarshare_storage_error("A downloaded object has an invalid header length.")
+  }
+  header <- readBin(input, "raw", header_len)
+  if (length(header) != header_len) {
+    tarshare_storage_error("A downloaded object is truncated.")
+  }
+  record <- unserialize(header)
   bundle <- record$bundle
   if (is.null(bundle)) return(record)
   root <- file.path(stage, "files")
   for (dir in c("", bundle$directories)) tarshare_mkdir(file.path(root, dir))
   for (i in seq_along(bundle$files)) {
     output <- file(file.path(root, bundle$files[[i]]), "wb")
-    remaining <- bundle$sizes[[i]]
-    while (remaining > 0) {
-      bytes <- readBin(input, "raw", min(remaining, tarshare_chunk_size))
-      if (length(bytes) == 0L) {
-        close(output)
-        tarshare_storage_error("A downloaded object is truncated.")
+    tryCatch({
+      remaining <- bundle$sizes[[i]]
+      while (remaining > 0) {
+        bytes <- readBin(input, "raw", min(remaining, tarshare_chunk_size))
+        if (length(bytes) == 0L) tarshare_storage_error("A downloaded object is truncated.")
+        writeBin(bytes, output)
+        remaining <- remaining - length(bytes)
       }
-      writeBin(bytes, output)
-      remaining <- remaining - length(bytes)
-    }
-    close(output)
+    }, finally = close(output))
   }
   if (!tarshare_bundle_valid(stage, bundle, TRUE)) {
     tarshare_storage_error("A downloaded file bundle does not match its record.")
@@ -321,7 +335,7 @@ tarshare_deliver <- function(store, fetched, localize) {
       stop("Nonlocal file targets must return the bundle directory or every sidecar.",
            call. = FALSE)
     }
-    path <- tempfile("export-", tmpdir = store$mirror)
+    path <- tempfile("tarshare-export-")
     tarshare_copy_path(file.path(fetched$path, "files"), file.path(path, "files"))
   }
   tarshare_bundle_paths(path, record$bundle)

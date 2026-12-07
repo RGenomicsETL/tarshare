@@ -101,10 +101,11 @@ tar_shared_raw <- function(
   packages = targets::tar_option_get("packages"),
   ...
 ) {
+  tarshare_store_check(store)
   format <- match.arg(format)
   dots <- list(...)
   unsupported <- intersect(names(dots), c("deps", "string"))
-  if (length(unsupported)) {
+  if (length(unsupported) > 0L) {
     stop(
       "tar_shared() does not support overriding ",
       paste(unsupported, collapse = ", "), ".",
@@ -117,8 +118,8 @@ tar_shared_raw <- function(
     targets::tar_option_get("repository")
   }
   dots$repository <- repository
-  # Context is intentionally eager. Dynamic target/branch values belong in
-  # branch_context, which remains visible to ordinary targets dependency analysis.
+  # Context is resolved when the graph is built; dynamic target/branch values
+  # belong in branch_context so targets sees their dependencies.
   if (is.language(context) || is.expression(context)) {
     stop("context must be resolved at graph construction; use branch_context for target expressions.",
          call. = FALSE)

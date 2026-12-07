@@ -20,7 +20,7 @@ tarshare_server_error <- function(text, method) {
 }
 
 tarshare_string <- function(value, name) {
-  if (!is.character(value) || length(value) != 1L || is.na(value) || !nzchar(value)) {
+  if (!isTRUE(is.character(value) && length(value) == 1L && nzchar(value, keepNA = TRUE))) {
     stop(name, " must be one nonempty string.", call. = FALSE)
   }
   invisible(value)
@@ -33,13 +33,34 @@ tarshare_flag <- function(value, name) {
   invisible(value)
 }
 
-tarshare_seconds <- function(value, name, positive = FALSE) {
-  if (!is.numeric(value) || length(value) != 1L || is.na(value) || value < 0 ||
-      (positive && value == 0)) {
-    stop(name, " must be a ", if (positive) "positive" else "nonnegative",
-         " number of seconds.", call. = FALSE)
-  }
+tarshare_seconds <- function(value, name, positive = FALSE, allow_inf = FALSE) {
+  msg <- paste0(name, " must be a ", if (positive) "positive" else "nonnegative",
+                if (!allow_inf) " finite", " number of seconds.")
+  if (!is.numeric(value) || length(value) != 1L || is.na(value)) stop(msg, call. = FALSE)
+  if (!allow_inf && !is.finite(value)) stop(msg, call. = FALSE)
+  if (value < 0 || (positive && value == 0)) stop(msg, call. = FALSE)
   invisible(value)
+}
+
+tarshare_count <- function(value, name, min = 1L, allow_inf = FALSE) {
+  msg <- paste0(name, " must be a single ",
+                if (min == 0L) "nonnegative" else paste0("integer >= ", min),
+                if (allow_inf) " number or Inf." else " integer.")
+  if (!is.numeric(value) || length(value) != 1L || is.na(value)) stop(msg, call. = FALSE)
+  if (allow_inf && is.infinite(value) && value > 0) return(invisible(Inf))
+  if (!is.finite(value) || value < min || value > .Machine$integer.max ||
+      value != trunc(value)) {
+    stop(msg, call. = FALSE)
+  }
+  invisible(as.integer(value))
+}
+
+tarshare_is_live <- function(x) {
+  typeof(x) %in% c("environment", "externalptr", "weakref") || inherits(x, "connection")
+}
+
+tarshare_is_container <- function(x) {
+  typeof(x) %in% c("language", "pairlist", "expression", "list")
 }
 
 tarshare_mkdir <- function(path) {

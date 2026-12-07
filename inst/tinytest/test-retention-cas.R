@@ -140,12 +140,10 @@ for_each_store(function(fixture) {
 
 # Copying a subset to a moving backend cannot silently drop an unreturned sidecar.
 for_each_store(function(fixture) {
-  produce <- function() {
+  expect_error(suppressMessages(tarshare_run({
     path <- tarshare_path("data.txt")
     writeLines("data", path)
     writeLines("sidecar", paste0(path, ".idx"))
     path
-  }
-  expect_error(suppressMessages(tarshare_run(produce(), fixture$store, format = "file",
-    localize = TRUE)), "every sidecar")
+  }, fixture$store, format = "file", localize = TRUE)), "every sidecar")
 })

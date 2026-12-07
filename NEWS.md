@@ -2,10 +2,11 @@
 
 * The store is a DuckDB database served over NNG by the ducknng extension.
   `tarshare_serve()` serves it on `tcp://`, `tls+tcp://`, `ipc://` or
-  `inproc://`; `tarshare_connect()` describes it for clients, with `url` for a
-  served store or `path` for a store opened by one process. Each protocol
-  verb is a SQL method in the server database. Content objects can live in
-  a DuckLake on a directory or an object store (`tarshare_lake()`).
+  `inproc://`, with optional mutual TLS (`tls$ca`) and verified peer
+  allowlists (`tls$peers`). `tarshare_connect()` describes it for clients,
+  with `url` for a served store or `path` for a store opened by one process.
+  Each protocol verb is a SQL method in the server database. Content objects
+  can live in a DuckLake on a directory or an object store (`tarshare_lake()`).
 * A lease on a key belongs to the client connection that took it and ends
   when the connection closes; a holder busy in a long command keeps it
   without heartbeats.

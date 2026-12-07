@@ -21,12 +21,14 @@
 tarshare_context <- function(..., files = list(), options = character(),
                            env = character(), packages = character(), locale = FALSE) {
   values <- list(...)
-  if (length(values) && (is.null(names(values)) || any(!nzchar(names(values))) ||
-                         anyDuplicated(names(values)))) {
-    stop("Context values must have unique nonempty names.", call. = FALSE)
+  if (length(values) > 0L) {
+    nms <- names(values)
+    if (is.null(nms) || any(!nzchar(nms)) || anyDuplicated(nms) > 0L) {
+      stop("Context values must have unique nonempty names.", call. = FALSE)
+    }
   }
   for (names in list(options, env, packages)) {
-    if (!is.character(names) || anyNA(names) || any(!nzchar(names)) || anyDuplicated(names)) {
+    if (!is.character(names) || anyNA(names) || any(!nzchar(names)) || anyDuplicated(names) > 0L) {
       stop("Snapshot selectors must be unique nonempty character names.", call. = FALSE)
     }
   }
@@ -42,8 +44,7 @@ tarshare_context <- function(..., files = list(), options = character(),
     env = stats::setNames(as.list(Sys.getenv(env, unset = NA_character_)), env),
     packages = tarshare_package_records(packages, required = packages),
     locale = if (locale) Sys.getlocale() else NULL)
-  # Use the actual identity walker, including method definitions and live-resource
-  # rejection. No second environment scanner or validity authority is introduced.
+  # Validate the snapshot with the identity walker itself.
   tarshare_identity(quote(NULL), baseenv(), context = result)
   result
 }

@@ -39,9 +39,13 @@ tarshare_references <- function(store) {
     return(data.frame(owner = character(), key = character(), object = character(),
                       format = character()))
   }
-  refs <- as.data.frame(refs)
+  refs <- as.data.frame(refs, stringsAsFactors = FALSE)
   for (column in c("object", "format")) {
-    if (is.null(refs[[column]])) refs[[column]] <- NA_character_
+    refs[[column]] <- if (is.null(refs[[column]])) {
+      rep(NA_character_, nrow(refs))
+    } else {
+      as.character(refs[[column]])
+    }
   }
   refs[c("owner", "key", "object", "format")]
 }

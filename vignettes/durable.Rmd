@@ -83,9 +83,12 @@ next holder, as `count` did above. Make effects idempotent, or key them by
 something the effect itself checks, such as an output path that is written
 by rename.
 
-A step needs the lease. A holder that lost its lease, for example because
-its call was cancelled, gets a `tarshare_lease_lost` error from its next
-step and cannot publish.
+Starting a step requires the lease: if the lease was lost, `tarshare_step()`
+signals `tarshare_lease_lost`. Cancellation drops the lease and also refuses
+subsequent step records and publication; otherwise put-if-absent keeps the
+first recorded value or published result. Step values must be self-contained
+R values rather than temporary paths from `tarshare_path()`, which vanish
+when a process crashes.
 
 ## Task calls
 

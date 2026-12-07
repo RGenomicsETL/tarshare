@@ -146,6 +146,18 @@ run_here <- function(store, log) {
   tarshare:::tarshare_rpc(store, "put", list(hash = strrep("e", 64L), seq = 0L), body = as.raw(c(0, 0, 0)))
   expect_error(tarshare:::tarshare_rpc(store, "put_end", list(hash = strrep("e", 64L), chunks = 1L)),
                "do not match")
+  # chunk sequences must be contiguous from 0 to chunks - 1
+  chunk_a <- as.raw(c(1, 2, 3))
+  chunk_b <- as.raw(c(4, 5, 6))
+  bad_hash <- digest::digest(
+    paste0(digest::digest(chunk_a, algo = "sha256", serialize = FALSE),
+           digest::digest(chunk_b, algo = "sha256", serialize = FALSE)),
+    algo = "sha256", serialize = FALSE
+  )
+  tarshare:::tarshare_rpc(store, "put", list(hash = bad_hash, seq = -1L), body = chunk_a)
+  tarshare:::tarshare_rpc(store, "put", list(hash = bad_hash, seq = 1L), body = chunk_b)
+  expect_error(tarshare:::tarshare_rpc(store, "put_end", list(hash = bad_hash, chunks = 2L)),
+               "do not match")
   expect_identical(tarshare:::tarshare_rpc(store, "claim", list(key = key, owner = "t"))$state,
                    "leased")
 })()
@@ -167,6 +179,15 @@ run_here <- function(store, log) {
                                         owner = "other"))
   expect_identical(claim$state, "published")
   expect_identical(sort(tarshare_references(other)$owner), c("other", "test"))
+  # recording a step for an already-published key is refused and leaves steps empty
+  obj <- tarshare:::tarshare_store_value(other, list(schema = 1L, format = "rds", value = 99))
+  expect_error(
+    tarshare:::tarshare_rpc(other, "step_record",
+                            list(key = DBI::dbGetQuery(index, "SELECT key FROM results")$key,
+                                 name = "late", object = obj)),
+    class = "tarshare_lease_lost"
+  )
+  expect_identical(DBI::dbGetQuery(index, "SELECT count(*) AS n FROM steps")$n, 0)
 })()
 
 # PinsHold and FetchSafe: collection keeps every pinned result and its

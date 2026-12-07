@@ -23,7 +23,7 @@
 #' input <- tarshare_file(path)
 #' readLines(input)
 tarshare_file <- function(path, id = NULL) {
-  if (!is.character(path) || !length(path) || anyNA(path) || any(!nzchar(path))) {
+  if (!is.character(path) || length(path) == 0L || anyNA(path) || any(!nzchar(path))) {
     stop("path must contain nonempty input paths.", call. = FALSE)
   }
   original_names <- names(path)
@@ -39,7 +39,7 @@ tarshare_file <- function(path, id = NULL) {
   }
   path <- normalizePath(path.expand(path), winslash = "/", mustWork = FALSE)
   names(path) <- original_names
-  structure(path, class = c("tarshare_file", "character"), tarshare_id = unname(id))
+  tarshare_file_new(path, id)
 }
 
 #' Locate an output within the current shared computation
@@ -73,11 +73,11 @@ tarshare_scan_bundle <- function(root) {
   directories <- root
   files <- character()
   all_directories <- root
-  while (length(directories)) {
+  while (length(directories) > 0L) {
     current <- directories[[1L]]
     directories <- directories[-1L]
     paths <- list.files(current, all.files = TRUE, full.names = TRUE, no.. = TRUE)
-    if (!length(paths)) next
+    if (length(paths) == 0L) next
     links <- Sys.readlink(paths)
     if (any(!is.na(links) & nzchar(links))) {
       stop("Cached file bundles cannot contain symbolic links.", call. = FALSE)
@@ -95,7 +95,7 @@ tarshare_scan_bundle <- function(root) {
 }
 
 tarshare_relative <- function(paths, root) {
-  if (!length(paths)) return(character())
+  if (length(paths) == 0L) return(character())
   full <- normalizePath(paths, winslash = "/", mustWork = TRUE)
   root <- normalizePath(root, winslash = "/", mustWork = TRUE)
   inside <- full == root | startsWith(full, paste0(root, "/"))
@@ -106,7 +106,7 @@ tarshare_relative <- function(paths, root) {
 }
 
 tarshare_bundle <- function(value, root) {
-  if (!is.character(value) || !length(value) || anyNA(value) ||
+  if (!is.character(value) || length(value) == 0L || anyNA(value) ||
       any(!nzchar(value)) || any(!file.exists(value))) {
     stop("A file computation must return existing output paths.", call. = FALSE)
   }
