@@ -2,14 +2,21 @@
 # Runs the exact TarshareV2 protocol over any ducknng_obj_* store (local dir or S3/MinIO/R2)
 # using If-None-Match: * and If-Match: <etag> CAS + monotonic epoch fencing.
 
-tarshare_obj_run_key <- function(key) paste0("runs/", key, ".json")
+tarshare_obj_run_key <- function(key) {
+  safe <- if (tarshare_is_safe_key(key)) key else paste0("k-", digest::digest(key, algo = "sha256"))
+  paste0("runs/", safe, ".json")
+}
 tarshare_obj_pin_key <- function(owner) paste0("pins/", digest::digest(owner, algo = "sha256"), ".json")
-tarshare_obj_blob_key <- function(artifact_id) paste0("blobs/", substr(artifact_id, 1L, 2L), "/", artifact_id)
+tarshare_obj_blob_key <- function(artifact_id) {
+  tarshare_valid_sha256(artifact_id)
+  paste0("blobs/", substr(artifact_id, 1L, 2L), "/", artifact_id)
+}
 
 tarshare_obj_get_json <- function(con, obj_name, key) {
-  q <- sprintf("SELECT ducknng_obj_get(%s, %s) AS r",
-               tarshare_sql_quote(obj_name), tarshare_sql_quote(key))
-  res <- DBI::dbGetQuery(con, q)$r
+  res <- DBI::dbGetQuery(
+    con, "SELECT ducknng_obj_get(?, ?) AS r",
+    params = list(obj_name, key)
+  )$r
   if (!isTRUE(res$found)) {
     return(list(found = FALSE, doc = NULL, etag = NULL))
   }
@@ -21,12 +28,17 @@ tarshare_obj_get_json <- function(con, obj_name, key) {
 tarshare_obj_put_json <- function(con, obj_name, key, doc, if_none_match = NULL, if_match = NULL) {
   txt <- as.character(jsonlite::toJSON(doc, auto_unbox = TRUE, null = "null", digits = NA))
   raw_b <- charToRaw(enc2utf8(txt))
-  inm <- if (is.null(if_none_match)) "NULL" else tarshare_sql_quote(if_none_match)
-  im <- if (is.null(if_match)) "NULL" else tarshare_sql_quote(if_match)
-  q <- sprintf("SELECT ducknng_obj_put(%s, %s, %s, %s, %s) AS r",
-               tarshare_sql_quote(obj_name), tarshare_sql_quote(key),
-               tarshare_sql_blob(raw_b), inm, im)
-  DBI::dbGetQuery(con, q)$r
+  inm <- if (is.null(if_none_match)) NA_character_ else as.character(if_none_match)
+  im <- if (is.null(if_match)) NA_character_ else as.character(if_match)
+  DBI::dbGetQuery(
+    con, "SELECT ducknng_obj_put(?, ?, ?, ?, ?) AS r",
+    params = list(obj_name, key, list(raw_b), inm, im)
+  )$r
+}
+
+tarshare_obj_blob_exists <- function(con, obj_name, artifact_id) {
+  bk <- tarshare_obj_blob_key(artifact_id)
+  isTRUE(DBI::dbGetQuery(con, "SELECT ducknng_obj_stat(?, ?) AS r", params = list(obj_name, bk))$r$exists)
 }
 
 tarshare_obj_ls_all <- function(con, obj_name, prefix) {
@@ -150,7 +162,6 @@ tarshare_obj_refresh_doc <- function(doc, now) {
 # Backend dispatcher for serverless object-store mode (local dir or S3/MinIO/R2).
 tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
   con <- store$con
-  now <- tarshare_now_ms()
   ttl_ms <- as.numeric(store$lease_ttl) * 1000
 
   switch(verb,
@@ -165,6 +176,7 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       key <- params$key
       owner <- params$owner
       res <- tarshare_obj_cas_run(store, key, function(doc) {
+        now <- tarshare_now_ms()
         if (is.null(doc)) {
           doc <- tarshare_obj_new_run_doc(key, format = params$format %||% "rds",
                                           parent_key = params$parent_key)
@@ -193,13 +205,7 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
             state = "leased", epoch = doc$epoch, format = doc$format
           )))
         }
-        if (identical(doc$state, "running") && identical(doc$lease_holder, store$client_id)) {
-          doc$lease_expires_ms <- now + ttl_ms
-          doc$updated_ms <- now
-          return(list(write = TRUE, doc = doc, out = list(
-            state = "leased", epoch = doc$epoch, format = doc$format
-          )))
-        }
+        # Re-entrant claim while running returns 'busy' (matching TarshareV2.tla & server.R)
         list(write = FALSE, out = list(
           state = if (identical(doc$state, "suspended")) "suspended" else "busy",
           epoch = doc$epoch, wake_at_ms = doc$wake_at_ms, wait_signal = doc$wait_signal
@@ -240,10 +246,11 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       for (rkey in ls_df$key) {
         got <- tarshare_obj_get_json(con, store$obj_name, rkey)
         if (!got$found) next
-        doc <- tarshare_obj_refresh_doc(got$doc, now)
+        doc <- tarshare_obj_refresh_doc(got$doc, tarshare_now_ms())
         if (!identical(doc$state, "runnable")) next
         if (is.null(doc$handler) || !(doc$handler %in% handlers)) next
         picked <- tarshare_obj_cas_run(store, doc$key, function(d) {
+          now <- tarshare_now_ms()
           if (is.null(d)) return(list(write = FALSE, out = list(found = FALSE)))
           d <- tarshare_obj_refresh_doc(d, now)
           if (!identical(d$state, "runnable") || is.null(d$handler) || !(d$handler %in% handlers)) {
@@ -269,12 +276,12 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       owner <- params$owner
       got <- tarshare_obj_get_json(con, store$obj_name, tarshare_obj_run_key(key))
       if (!got$found) return(list(exists = FALSE, state = "empty"))
+      now <- tarshare_now_ms()
       doc <- tarshare_obj_refresh_doc(got$doc, now)
       if (!identical(doc$state, got$doc$state)) {
-        # Persist timer wake or lease expiry cleanly
         tarshare_obj_cas_run(store, key, function(d) {
           if (is.null(d)) return(list(write = FALSE, out = NULL))
-          d2 <- tarshare_obj_refresh_doc(d, now)
+          d2 <- tarshare_obj_refresh_doc(d, tarshare_now_ms())
           if (identical(d2$state, d$state)) return(list(write = FALSE, out = NULL))
           list(write = TRUE, doc = d2, out = NULL)
         })
@@ -295,6 +302,8 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       sname <- params$name
       epoch <- as.numeric(params$epoch)
       tarshare_obj_cas_run(store, key, function(doc) {
+        now <- tarshare_now_ms()
+        doc <- tarshare_obj_refresh_doc(doc, now)
         if (is.null(doc) || !identical(doc$state, "running") ||
             !identical(doc$lease_holder, store$client_id) || as.numeric(doc$epoch) != epoch) {
           tarshare_abort("tarshare_epoch_lost", paste("Lease or epoch no longer valid for", key))
@@ -331,7 +340,15 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       key <- params$key
       seq_i <- as.integer(params$seq)
       epoch <- as.numeric(params$epoch)
+      has_inline <- !is.null(params$value_inline) && nzchar(params$value_inline)
+      if (!has_inline) {
+        if (is.null(params$artifact_id) || !tarshare_obj_blob_exists(con, store$obj_name, params$artifact_id)) {
+          tarshare_storage_error(paste("Step artifact missing in object store:", params$artifact_id))
+        }
+      }
       tarshare_obj_cas_run(store, key, function(doc) {
+        now <- tarshare_now_ms()
+        doc <- tarshare_obj_refresh_doc(doc, now)
         if (is.null(doc) || !identical(doc$state, "running") ||
             !identical(doc$lease_holder, store$client_id) || as.numeric(doc$epoch) != epoch) {
           tarshare_abort("tarshare_epoch_lost", paste("Lease or epoch no longer valid for", key))
@@ -348,7 +365,7 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
         ev$state <- "completed"
         ev$format <- params$format %||% "rds"
         ev$artifact_id <- if (!is.null(params$artifact_id) && nzchar(params$artifact_id)) params$artifact_id else NULL
-        ev$value_inline <- if (!is.null(params$value_inline) && nzchar(params$value_inline)) params$value_inline else NULL
+        ev$value_inline <- if (has_inline) params$value_inline else NULL
         ev$error_msg <- NULL
         ev$updated_ms <- now
         doc$events[[idx[[1L]]]] <- ev
@@ -357,10 +374,133 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       })
     },
 
+    step_sleep = {
+      key <- params$key
+      seq_i <- as.integer(params$seq)
+      sname <- params$name
+      epoch <- as.numeric(params$epoch)
+      sleep_ms <- as.numeric(params$sleep_ms %||% 0)
+      tarshare_obj_cas_run(store, key, function(doc) {
+        now <- tarshare_now_ms()
+        doc <- tarshare_obj_refresh_doc(doc, now)
+        if (is.null(doc) || !identical(doc$state, "running") ||
+            !identical(doc$lease_holder, store$client_id) || as.numeric(doc$epoch) != epoch) {
+          tarshare_abort("tarshare_epoch_lost", paste("Lease or epoch no longer valid for", key))
+        }
+        idx <- which(vapply(doc$events, function(e) as.integer(e$seq) == seq_i, logical(1L)))
+        wrote <- FALSE
+        if (length(idx) > 0L) {
+          ev <- doc$events[[idx[[1L]]]]
+          if (!identical(ev$name, sname)) {
+            tarshare_abort("tarshare_replay_mismatch",
+                           sprintf("Step %d expected '%s' but got '%s'", seq_i, ev$name, sname))
+          }
+          wake_ms <- as.numeric(ev$value_inline)
+        } else {
+          wake_ms <- now + sleep_ms
+          ev <- list(
+            key = key, seq = seq_i, name = sname, state = "completed",
+            format = "timer", artifact_id = NULL,
+            value_inline = format(round(wake_ms), scientific = FALSE),
+            attempts = 1L, error_msg = NULL, updated_ms = now
+          )
+          doc$events[[length(doc$events) + 1L]] <- ev
+          doc$updated_ms <- now
+          wrote <- TRUE
+        }
+        if (now < wake_ms) {
+          doc$state <- "suspended"
+          doc$lease_holder <- NULL
+          doc$lease_expires_ms <- NULL
+          doc$epoch <- as.numeric(doc$epoch) + 1
+          doc$wake_at_ms <- wake_ms
+          doc$wait_signal <- NULL
+          doc$updated_ms <- now
+          return(list(write = TRUE, doc = doc, out = list(status = "suspended", wake_at_ms = wake_ms)))
+        }
+        list(write = wrote, doc = doc, out = list(status = "awake", wake_at_ms = wake_ms))
+      })
+    },
+
+    step_wait_signal = {
+      key <- params$key
+      seq_i <- as.integer(params$seq)
+      step_name <- params$step_name
+      sig_name <- params$signal_name
+      epoch <- as.numeric(params$epoch)
+      tarshare_obj_cas_run(store, key, function(doc) {
+        now <- tarshare_now_ms()
+        doc <- tarshare_obj_refresh_doc(doc, now)
+        if (is.null(doc) || !identical(doc$state, "running") ||
+            !identical(doc$lease_holder, store$client_id) || as.numeric(doc$epoch) != epoch) {
+          tarshare_abort("tarshare_epoch_lost", paste("Lease or epoch no longer valid for", key))
+        }
+        idx <- which(vapply(doc$events, function(e) as.integer(e$seq) == seq_i, logical(1L)))
+        if (length(idx) > 0L) {
+          ev <- doc$events[[idx[[1L]]]]
+          if (!identical(ev$name, step_name)) {
+            tarshare_abort("tarshare_replay_mismatch",
+                           sprintf("Step %d expected '%s' but got '%s'", seq_i, ev$name, step_name))
+          }
+          if (identical(ev$state, "completed")) {
+            return(list(write = FALSE, out = list(
+              status = "completed", artifact_id = ev$artifact_id, value_inline = ev$value_inline
+            )))
+          }
+          ev$attempts <- as.integer(ev$attempts %||% 0L) + 1L
+          ev$updated_ms <- now
+          ev_idx <- idx[[1L]]
+        } else {
+          ev <- list(
+            key = key, seq = seq_i, name = step_name, state = "started",
+            format = "rds", artifact_id = NULL, value_inline = NULL,
+            attempts = 1L, error_msg = NULL, updated_ms = now
+          )
+          ev_idx <- length(doc$events) + 1L
+        }
+
+        # Atomically check & consume oldest unconsumed signal OR suspend!
+        sig_idx <- NA_integer_
+        for (i in seq_along(doc$signals)) {
+          s <- doc$signals[[i]]
+          if (identical(s$name, sig_name) && !isTRUE(s$consumed)) {
+            sig_idx <- i
+            break
+          }
+        }
+        if (!is.na(sig_idx)) {
+          s <- doc$signals[[sig_idx]]
+          doc$signals[[sig_idx]]$consumed <- TRUE
+          ev$state <- "completed"
+          ev$artifact_id <- s$artifact_id
+          ev$value_inline <- s$payload_inline
+          ev$updated_ms <- now
+          doc$events[[ev_idx]] <- ev
+          doc$lease_expires_ms <- now + ttl_ms
+          doc$updated_ms <- now
+          return(list(write = TRUE, doc = doc, out = list(
+            status = "completed", artifact_id = ev$artifact_id, value_inline = ev$value_inline
+          )))
+        }
+
+        doc$events[[ev_idx]] <- ev
+        doc$state <- "suspended"
+        doc$lease_holder <- NULL
+        doc$lease_expires_ms <- NULL
+        doc$epoch <- as.numeric(doc$epoch) + 1
+        doc$wake_at_ms <- NULL
+        doc$wait_signal <- sig_name
+        doc$updated_ms <- now
+        list(write = TRUE, doc = doc, out = list(status = "suspended"))
+      })
+    },
+
     suspend = {
       key <- params$key
       epoch <- as.numeric(params$epoch)
       tarshare_obj_cas_run(store, key, function(doc) {
+        now <- tarshare_now_ms()
+        doc <- tarshare_obj_refresh_doc(doc, now)
         if (is.null(doc) || !identical(doc$state, "running") ||
             !identical(doc$lease_holder, store$client_id) || as.numeric(doc$epoch) != epoch) {
           tarshare_abort("tarshare_epoch_lost", paste("Lease or epoch no longer valid for", key))
@@ -380,6 +520,7 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       key <- params$key
       sig_name <- params$name
       tarshare_obj_cas_run(store, key, function(doc) {
+        now <- tarshare_now_ms()
         if (is.null(doc)) {
           doc <- tarshare_obj_new_run_doc(key)
         }
@@ -401,33 +542,12 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       })
     },
 
-    consume_signal = {
-      key <- params$key
-      sig_name <- params$name
-      epoch <- as.numeric(params$epoch)
-      tarshare_obj_cas_run(store, key, function(doc) {
-        if (is.null(doc) || !identical(doc$state, "running") ||
-            !identical(doc$lease_holder, store$client_id) || as.numeric(doc$epoch) != epoch) {
-          tarshare_abort("tarshare_epoch_lost", paste("Lease or epoch no longer valid for", key))
-        }
-        for (i in seq_along(doc$signals)) {
-          s <- doc$signals[[i]]
-          if (identical(s$name, sig_name) && !isTRUE(s$consumed)) {
-            doc$signals[[i]]$consumed <- TRUE
-            doc$updated_ms <- now
-            return(list(write = TRUE, doc = doc, out = list(
-              found = TRUE, seq = s$seq, payload_inline = s$payload_inline, artifact_id = s$artifact_id
-            )))
-          }
-        }
-        list(write = FALSE, out = list(found = FALSE))
-      })
-    },
-
     abandon = {
       key <- params$key
       epoch <- as.numeric(params$epoch)
       tarshare_obj_cas_run(store, key, function(doc) {
+        now <- tarshare_now_ms()
+        doc <- tarshare_obj_refresh_doc(doc, now)
         if (is.null(doc) || !identical(doc$state, "running") ||
             !identical(doc$lease_holder, store$client_id) || as.numeric(doc$epoch) != epoch) {
           return(list(write = FALSE, out = list(ok = FALSE)))
@@ -446,7 +566,9 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       cascade <- isTRUE(params$cascade %||% TRUE)
       cancel_one <- function(k) {
         tarshare_obj_cas_run(store, k, function(doc) {
+          now <- tarshare_now_ms()
           if (is.null(doc)) return(list(write = FALSE, out = list(key = k, state = "empty", epoch = 0)))
+          doc <- tarshare_obj_refresh_doc(doc, now)
           if (doc$state %in% c("runnable", "running", "suspended")) {
             doc$state <- "cancelled"
             doc$lease_holder <- NULL
@@ -485,6 +607,8 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       key <- params$key
       epoch <- as.numeric(params$epoch)
       tarshare_obj_cas_run(store, key, function(doc) {
+        now <- tarshare_now_ms()
+        doc <- tarshare_obj_refresh_doc(doc, now)
         if (is.null(doc) || !identical(doc$state, "running") ||
             !identical(doc$lease_holder, store$client_id) || as.numeric(doc$epoch) != epoch) {
           tarshare_abort("tarshare_epoch_lost", paste("Lease or epoch no longer valid for", key))
@@ -503,7 +627,15 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       key <- params$key
       epoch <- as.numeric(params$epoch)
       owner <- params$owner
+      has_inline <- !is.null(params$result_inline) && nzchar(params$result_inline)
+      if (!has_inline) {
+        if (is.null(params$artifact_id) || !tarshare_obj_blob_exists(con, store$obj_name, params$artifact_id)) {
+          tarshare_storage_error(paste("Artifact missing in object store before publish:", params$artifact_id))
+        }
+      }
       res <- tarshare_obj_cas_run(store, key, function(doc) {
+        now <- tarshare_now_ms()
+        doc <- tarshare_obj_refresh_doc(doc, now)
         if (is.null(doc)) tarshare_storage_error(paste("Cannot publish unknown run:", key))
         if (identical(doc$state, "cancelled")) {
           tarshare_abort("tarshare_cancelled", paste("Run was cancelled:", key))
@@ -527,7 +659,7 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
         doc$lease_expires_ms <- NULL
         doc$artifact_id <- if (!is.null(params$artifact_id) && nzchar(params$artifact_id)) params$artifact_id else NULL
         doc$format <- params$format %||% "rds"
-        doc$result_inline <- if (!is.null(params$result_inline) && nzchar(params$result_inline)) params$result_inline else NULL
+        doc$result_inline <- if (has_inline) params$result_inline else NULL
         doc$size_bytes <- as.numeric(params$size_bytes %||% 0)
         doc$wake_at_ms <- NULL
         doc$wait_signal <- NULL
@@ -549,6 +681,7 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
     },
 
     list_runs = {
+      now <- tarshare_now_ms()
       ls_df <- tarshare_obj_ls_all(con, store$obj_name, "runs/")
       out <- list()
       for (rk in ls_df$key) {
@@ -575,7 +708,15 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
     },
 
     retain = {
-      tarshare_obj_cas_pins(store, params$owner, function(ks) c(ks, as.character(params$keys)))
+      want <- unique(as.character(params$keys))
+      pub_keys <- character()
+      for (k in want) {
+        g <- tarshare_obj_get_json(con, store$obj_name, tarshare_obj_run_key(k))
+        if (g$found && identical(g$doc$state, "published")) pub_keys <- c(pub_keys, k)
+      }
+      if (length(pub_keys) > 0L) {
+        tarshare_obj_cas_pins(store, params$owner, function(ks) c(ks, pub_keys))
+      }
       list(ok = TRUE)
     },
 
@@ -583,8 +724,7 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       drop_keys <- params$keys
       if (is.null(drop_keys)) {
         pkey <- tarshare_obj_pin_key(params$owner)
-        DBI::dbGetQuery(con, sprintf("SELECT ducknng_obj_delete(%s, %s) AS r",
-                                     tarshare_sql_quote(store$obj_name), tarshare_sql_quote(pkey)))
+        DBI::dbGetQuery(con, "SELECT ducknng_obj_delete(?, ?) AS r", params = list(store$obj_name, pkey))
       } else {
         tarshare_obj_cas_pins(store, params$owner, function(ks) setdiff(ks, as.character(drop_keys)))
       }
@@ -603,12 +743,25 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
     },
 
     collect = {
+      now <- tarshare_now_ms()
       dry_run <- isTRUE(params$dry_run)
       max_age_ms <- if (!is.null(params$max_age_ms)) as.numeric(params$max_age_ms) else Inf
       max_bytes <- if (!is.null(params$max_bytes)) as.numeric(params$max_bytes) else Inf
       run_ttl_ms <- if (!is.null(params$run_ttl_ms)) as.numeric(params$run_ttl_ms) else Inf
+      grace_ms <- if (!is.null(params$grace_ms)) as.numeric(params$grace_ms) else 0
 
-      # 1. Gather all pinned keys
+      # 1. Scan runs FIRST, then pins (so concurrent pin+publish cannot be missed!)
+      run_df <- tarshare_obj_ls_all(con, store$obj_name, "runs/")
+      run_entries <- list()
+      for (rk in run_df$key) {
+        g <- tarshare_obj_get_json(con, store$obj_name, rk)
+        if (g$found) {
+          run_entries[[length(run_entries) + 1L]] <- list(
+            rkey = rk, etag = g$etag, doc = tarshare_obj_refresh_doc(g$doc, now)
+          )
+        }
+      }
+
       pin_df <- tarshare_obj_ls_all(con, store$obj_name, "pins/")
       pinned <- character()
       for (pk in pin_df$key) {
@@ -619,26 +772,23 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       }
       pinned <- unique(pinned)
 
-      # 2. Scan all runs
-      run_df <- tarshare_obj_ls_all(con, store$obj_name, "runs/")
+      # 2. Classify runs
       unpinned_pub <- list()
       evict_pub <- list()
       evict_open <- list()
       surviving_docs <- list()
 
-      for (rk in run_df$key) {
-        g <- tarshare_obj_get_json(con, store$obj_name, rk)
-        if (!g$found) next
-        d <- tarshare_obj_refresh_doc(g$doc, now)
+      for (entry in run_entries) {
+        d <- entry$doc
         if (identical(d$state, "published")) {
           if (d$key %in% pinned) {
             surviving_docs[[length(surviving_docs) + 1L]] <- d
           } else {
-            unpinned_pub[[length(unpinned_pub) + 1L]] <- list(rkey = rk, etag = g$etag, doc = d)
+            unpinned_pub[[length(unpinned_pub) + 1L]] <- entry
           }
         } else if (d$state %in% c("runnable", "suspended", "cancelled", "failed") &&
                    is.finite(run_ttl_ms) && (now - as.numeric(d$updated_ms %||% 0)) >= run_ttl_ms) {
-          evict_open[[length(evict_open) + 1L]] <- list(rkey = rk, etag = g$etag, doc = d)
+          evict_open[[length(evict_open) + 1L]] <- entry
         } else {
           surviving_docs[[length(surviving_docs) + 1L]] <- d
         }
@@ -662,13 +812,37 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
         }
       }
 
+      actual_evict_pub <- 0L
+      actual_evict_open <- 0L
       if (!dry_run) {
-        for (item in c(evict_pub, evict_open)) {
-          q <- sprintf("SELECT ducknng_obj_delete(%s, %s, %s) AS r",
-                       tarshare_sql_quote(store$obj_name), tarshare_sql_quote(item$rkey),
-                       tarshare_sql_quote(item$etag))
-          try(DBI::dbGetQuery(con, q), silent = TRUE)
+        for (item in evict_pub) {
+          del <- tryCatch(
+            DBI::dbGetQuery(con, "SELECT ducknng_obj_delete(?, ?, ?) AS r",
+                            params = list(store$obj_name, item$rkey, item$etag))$r,
+            error = function(e) list(deleted = FALSE)
+          )
+          if (isTRUE(del$deleted)) {
+            actual_evict_pub <- actual_evict_pub + 1L
+          } else {
+            # ETag changed concurrently -> keep run's blobs protected!
+            surviving_docs[[length(surviving_docs) + 1L]] <- item$doc
+          }
         }
+        for (item in evict_open) {
+          del <- tryCatch(
+            DBI::dbGetQuery(con, "SELECT ducknng_obj_delete(?, ?, ?) AS r",
+                            params = list(store$obj_name, item$rkey, item$etag))$r,
+            error = function(e) list(deleted = FALSE)
+          )
+          if (isTRUE(del$deleted)) {
+            actual_evict_open <- actual_evict_open + 1L
+          } else {
+            surviving_docs[[length(surviving_docs) + 1L]] <- item$doc
+          }
+        }
+      } else {
+        actual_evict_pub <- length(evict_pub)
+        actual_evict_open <- length(evict_open)
       }
 
       # 3. Collect all surviving artifact references
@@ -690,7 +864,7 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
       }
       live_ids <- unique(live_ids)
 
-      # 4. Sweep unreferenced blobs via ducknng_obj_delete
+      # 4. Sweep unreferenced blobs via ducknng_obj_delete (respecting grace_ms)
       blob_df <- tarshare_obj_ls_all(con, store$obj_name, "blobs/")
       del_arts <- 0L
       freed_bytes <- 0
@@ -698,21 +872,30 @@ tarshare_obj_call <- function(store, verb, params = list(), body = NULL) {
         for (i in seq_len(nrow(blob_df))) {
           bk <- blob_df$key[[i]]
           aid <- basename(bk)
+          mt <- as.numeric(blob_df$mtime_ms[[i]])
+          if (grace_ms > 0 && is.finite(mt) && mt > 0 && (now - mt) < grace_ms) next
           if (!(aid %in% live_ids)) {
-            del_arts <- del_arts + 1L
-            freed_bytes <- freed_bytes + as.numeric(blob_df$size[[i]])
-            if (!dry_run) {
-              q <- sprintf("SELECT ducknng_obj_delete(%s, %s) AS r",
-                           tarshare_sql_quote(store$obj_name), tarshare_sql_quote(bk))
-              try(DBI::dbGetQuery(con, q), silent = TRUE)
+            if (dry_run) {
+              del_arts <- del_arts + 1L
+              freed_bytes <- freed_bytes + as.numeric(blob_df$size[[i]])
+            } else {
+              del <- tryCatch(
+                DBI::dbGetQuery(con, "SELECT ducknng_obj_delete(?, ?) AS r",
+                                params = list(store$obj_name, bk))$r,
+                error = function(e) list(deleted = FALSE)
+              )
+              if (isTRUE(del$deleted)) {
+                del_arts <- del_arts + 1L
+                freed_bytes <- freed_bytes + as.numeric(blob_df$size[[i]])
+              }
             }
           }
         }
       }
 
       list(
-        evicted_runs = length(evict_pub),
-        reaped_open_runs = length(evict_open),
+        evicted_runs = actual_evict_pub,
+        reaped_open_runs = actual_evict_open,
         deleted_artifacts = del_arts,
         freed_bytes = freed_bytes,
         retained_runs = retained_pub,

@@ -76,14 +76,23 @@ tarshare_serve <- function(path = NULL,
   con <- Rducknng::rducknng_connect()
   service <- paste0("tarshare-", tarshare_rand_hex(8L))
   obj_store_name <- paste0("ts_blobs_", tarshare_rand_hex(4L))
+  instance_token <- tarshare_rand_hex(16L)
+  obj_is_s3 <- grepl("^s3://", obj_root, ignore.case = TRUE)
+  instance_file <- NULL
+  if (!obj_is_s3) {
+    instance_file <- file.path(obj_root, ".tarshare-instance")
+    writeLines(instance_token, instance_file)
+  }
   server <- structure(
     list(
       con = con,
       url = url,
       path = path,
       obj_root = obj_root,
-      obj_is_s3 = grepl("^s3://", obj_root, ignore.case = TRUE),
+      obj_is_s3 = obj_is_s3,
       obj_store_name = obj_store_name,
+      instance_token = instance_token,
+      instance_file = instance_file,
       temp_blobs = temp_blobs,
       inline_max_bytes = inline_max_bytes,
       service = service
@@ -121,7 +130,8 @@ tarshare_serve <- function(path = NULL,
     obj_store_name = obj_store_name,
     obj_root = obj_root,
     obj_is_s3 = server$obj_is_s3,
-    inline_max_bytes = inline_max_bytes
+    inline_max_bytes = inline_max_bytes,
+    instance_token = instance_token
   )
   for (vname in names(verbs$methods)) {
     DBI::dbGetQuery(
@@ -137,8 +147,11 @@ tarshare_serve <- function(path = NULL,
     con,
     sprintf("SELECT ducknng_set_method_limits('ts_put_chunk', %.0f, 0)", frame),
     sprintf("SELECT ducknng_set_method_limits('ts_get_chunk', 0, %.0f)", frame),
+    sprintf("SELECT ducknng_set_method_limits('ts_cas_put_chunk', %.0f, 0)", frame),
+    sprintf("SELECT ducknng_set_method_limits('ts_cas_get_chunk', 0, %.0f)", frame),
     sprintf("SELECT ducknng_set_method_limits('ts_publish', %.0f, %.0f)", frame, frame),
     sprintf("SELECT ducknng_set_method_limits('ts_step_commit', %.0f, %.0f)", frame, frame),
+    sprintf("SELECT ducknng_set_method_limits('ts_step_wait_signal', %.0f, %.0f)", frame, frame),
     sprintf("SELECT ducknng_set_method_limits('ts_claim', 0, %.0f)", frame),
     sprintf("SELECT ducknng_set_method_limits('ts_await', 0, %.0f)", frame)
   )
@@ -165,12 +178,14 @@ tarshare_serve <- function(path = NULL,
     params = list(service, verbs$pipe_close)
   )
 
+  # Always register wake_timers so suspended timers wake even when auto-GC is disabled.
+  DBI::dbGetQuery(
+    con,
+    "SELECT ducknng_register_timer_hook(?, 'wake_timers', ?, 1000::UBIGINT)",
+    params = list(service, verbs$wake_timers)
+  )
+
   if (is.finite(collect_every)) {
-    DBI::dbGetQuery(
-      con,
-      sprintf("SELECT ducknng_register_timer_hook(?, 'wake_timers', ?, 1000::UBIGINT)"),
-      params = list(service, verbs$wake_timers)
-    )
     DBI::dbGetQuery(
       con,
       sprintf(
@@ -207,6 +222,9 @@ tarshare_stop <- function(server) {
     if ("store" %in% attached) {
       try(DBI::dbExecute(con, "DETACH store"), silent = TRUE)
     }
+  }
+  if (!is.null(server$instance_file) && file.exists(server$instance_file)) {
+    unlink(server$instance_file)
   }
   if (!is.null(server$temp_blobs) && dir.exists(server$temp_blobs)) {
     unlink(server$temp_blobs, recursive = TRUE)
@@ -293,6 +311,12 @@ tarshare_server_schema <- function(con) {
        format VARCHAR NOT NULL,
        created_ms BIGINT NOT NULL
      )",
+    "CREATE TABLE IF NOT EXISTS cas_objects (
+       key VARCHAR PRIMARY KEY,
+       obj_key VARCHAR NOT NULL,
+       size_bytes BIGINT NOT NULL,
+       created_ms BIGINT NOT NULL
+     )",
     # Live connection state resets cleanly on server startup:
     # drop leases/holds/staged and move any interrupted 'running' runs back to 'runnable' with bumped epoch.
     "CREATE OR REPLACE TABLE leases (
@@ -314,6 +338,13 @@ tarshare_server_schema <- function(con) {
        seq INTEGER NOT NULL,
        bytes BLOB NOT NULL,
        PRIMARY KEY (pipe, artifact_id, seq)
+     )",
+    "CREATE OR REPLACE TABLE cas_staged (
+       pipe UBIGINT NOT NULL,
+       key VARCHAR NOT NULL,
+       seq INTEGER NOT NULL,
+       bytes BLOB NOT NULL,
+       PRIMARY KEY (pipe, key, seq)
      )",
     "UPDATE runs SET state = 'runnable', epoch = epoch + 1 WHERE state = 'running'"
   )
@@ -377,12 +408,14 @@ tarshare_url_check <- function(url, tls, insecure) {
 }
 
 # Build atomic SQL protocol methods implementing TarshareV2.tla directly on DuckDB + ducknng_obj_*.
-tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, inline_max_bytes) {
+tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, inline_max_bytes,
+                                  instance_token) {
   pipe <- "(SELECT pipe_id FROM ducknng_request_subject())"
   live <- sprintf("(SELECT pipe_id FROM ducknng_list_pipes('%s'))", service)
   now_ms <- "CAST(epoch_ms(current_timestamp) AS BIGINT)"
   osn <- gsub("'", "''", obj_store_name, fixed = TRUE)
   oroot_q <- gsub("'", "''", obj_root, fixed = TRUE)
+  tok_q <- gsub("'", "''", instance_token, fixed = TRUE)
 
   fill <- function(sql) {
     sql <- paste("USE store;", sql)
@@ -391,6 +424,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
     sql <- gsub("{now}", now_ms, sql, fixed = TRUE)
     sql <- gsub("{obj}", osn, sql, fixed = TRUE)
     sql <- gsub("{obj_root}", oroot_q, sql, fixed = TRUE)
+    sql <- gsub("{inst_tok}", tok_q, sql, fixed = TRUE)
     sql <- gsub("{inline_max}", as.character(as.integer(inline_max_bytes)), sql, fixed = TRUE)
     sql <- gsub("{obj_is_s3}", if (obj_is_s3) "true" else "false", sql, fixed = TRUE)
     gsub("@([a-z_]+)", "((\\$1::JSON)->>'\\1')", sql)
@@ -417,11 +451,12 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
         protocol: 'tarshare.v2',
         inline_max_bytes: {inline_max},
         obj_root: '{obj_root}',
-        obj_is_s3: {obj_is_s3}
+        obj_is_s3: {obj_is_s3},
+        instance_token: '{inst_tok}'
       });
     ",
 
-    # CLAIM key format owner parent_key (exact TarshareV2 Claim transition)
+    # CLAIM key format owner parent_key (exact TarshareV2 Claim transition; re-entrant claim -> busy)
     claim = paste(wake_sql, "
       INSERT INTO runs (key, state, epoch, format, parent_key, created_ms, updated_ms, last_access_ms)
         SELECT @key, 'runnable', 0, COALESCE(@format, 'rds'), NULLIF(@parent_key, ''), {now}, {now}, {now}
@@ -441,6 +476,15 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
         WHERE r.key = @key AND r.state = 'published' AND r.artifact_id IS NOT NULL AND r.result_inline IS NULL
         ON CONFLICT DO NOTHING;
 
+      -- Record whether this call actually acquires a fresh lease (re-entrant same-pipe claim returns busy)
+      CREATE TEMP TABLE IF NOT EXISTS _cl_won (won BOOLEAN);
+      DELETE FROM _cl_won;
+      INSERT INTO _cl_won
+        SELECT EXISTS (
+          SELECT 1 FROM runs WHERE key = @key AND state = 'runnable'
+            AND NOT EXISTS (SELECT 1 FROM leases WHERE key = @key)
+        );
+
       -- Claim single-flight lease with epoch' = epoch + 1 if runnable and unleased
       UPDATE runs SET state = 'running', epoch = epoch + 1, updated_ms = {now}
         WHERE key = @key AND state = 'runnable'
@@ -457,7 +501,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
           WHEN r.state = 'published' THEN 'published'
           WHEN r.state = 'cancelled' THEN 'cancelled'
           WHEN r.state = 'failed' THEN 'failed'
-          WHEN r.state = 'running' AND l.pipe = {pipe} THEN 'leased'
+          WHEN r.state = 'running' AND l.pipe = {pipe} AND (SELECT won FROM _cl_won LIMIT 1) THEN 'leased'
           WHEN r.state = 'suspended' THEN 'suspended'
           ELSE 'busy'
         END,
@@ -556,12 +600,10 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
         WHERE e.key = @key AND e.seq = CAST(@seq AS INTEGER) AND e.name <> @name;
 
       INSERT INTO events (key, seq, name, state, format, attempts, updated_ms)
-        SELECT @key, CAST(@seq AS INTEGER), @name, 'started', COALESCE(@format, 'rds'), 1, {now}
-        WHERE NOT EXISTS (SELECT 1 FROM events WHERE key = @key AND seq = CAST(@seq AS INTEGER))
-        ON CONFLICT DO NOTHING;
-      UPDATE events SET attempts = attempts + 1, updated_ms = {now}
-        WHERE key = @key AND seq = CAST(@seq AS INTEGER) AND state = 'started'
-          AND updated_ms < {now};
+        VALUES (@key, CAST(@seq AS INTEGER), @name, 'started', COALESCE(@format, 'rds'), 1, {now})
+        ON CONFLICT (key, seq) DO UPDATE
+          SET attempts = CASE WHEN events.state = 'started' THEN events.attempts + 1 ELSE events.attempts END,
+              updated_ms = EXCLUDED.updated_ms;
 
       -- Hold step artifact for replay read if external
       INSERT INTO holds (pipe, artifact_id, kind, created_ms)
@@ -608,6 +650,129 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
       FROM events WHERE key = @key AND seq = CAST(@seq AS INTEGER);
     ",
 
+    # STEP_SLEEP key seq name epoch sleep_ms (atomic server-clock timer checkpoint + suspend!)
+    step_sleep = "
+      SELECT error('tarshare_epoch_lost: Lease or epoch no longer valid for ' || @key)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM runs r JOIN leases l ON l.key = r.key
+          WHERE r.key = @key AND r.state = 'running'
+            AND l.pipe = {pipe} AND r.epoch = CAST(@epoch AS BIGINT)
+        );
+      SELECT error('tarshare_replay_mismatch: Step ' || @seq || ' expected ' || e.name || ' but got ' || @name)
+        FROM events e
+        WHERE e.key = @key AND e.seq = CAST(@seq AS INTEGER) AND e.name <> @name;
+
+      INSERT INTO events (key, seq, name, state, format, value_inline, attempts, updated_ms)
+        VALUES (
+          @key, CAST(@seq AS INTEGER), @name, 'completed', 'timer',
+          CAST({now} + CAST(@sleep_ms AS BIGINT) AS VARCHAR), 1, {now}
+        )
+        ON CONFLICT (key, seq) DO NOTHING;
+
+      CREATE TEMP TABLE IF NOT EXISTS _slp_t (wake_ms BIGINT, should_suspend BOOLEAN);
+      DELETE FROM _slp_t;
+      INSERT INTO _slp_t
+        SELECT CAST(e.value_inline AS BIGINT), (CAST(e.value_inline AS BIGINT) > {now})
+        FROM events e
+        WHERE e.key = @key AND e.seq = CAST(@seq AS INTEGER);
+
+      DELETE FROM leases
+        WHERE key = @key AND pipe = {pipe}
+          AND EXISTS (SELECT 1 FROM _slp_t WHERE should_suspend);
+      UPDATE runs
+        SET state = 'suspended',
+            epoch = epoch + 1,
+            wake_at_ms = (SELECT wake_ms FROM _slp_t LIMIT 1),
+            wait_signal = NULL,
+            updated_ms = {now}
+        WHERE key = @key
+          AND EXISTS (SELECT 1 FROM _slp_t WHERE should_suspend);
+
+      SELECT to_json({
+        status: CASE WHEN (SELECT should_suspend FROM _slp_t LIMIT 1) THEN 'suspended' ELSE 'awake' END,
+        wake_at_ms: (SELECT wake_ms FROM _slp_t LIMIT 1)
+      });
+    ",
+
+    # STEP_WAIT_SIGNAL key seq step_name signal_name epoch (atomic consume+commit OR suspend!)
+    step_wait_signal = "
+      SELECT error('tarshare_epoch_lost: Lease or epoch no longer valid for ' || @key)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM runs r JOIN leases l ON l.key = r.key
+          WHERE r.key = @key AND r.state = 'running'
+            AND l.pipe = {pipe} AND r.epoch = CAST(@epoch AS BIGINT)
+        );
+      SELECT error('tarshare_replay_mismatch: Step ' || @seq || ' expected ' || e.name || ' but got ' || @step_name)
+        FROM events e
+        WHERE e.key = @key AND e.seq = CAST(@seq AS INTEGER) AND e.name <> @step_name;
+
+      INSERT INTO events (key, seq, name, state, format, attempts, updated_ms)
+        VALUES (@key, CAST(@seq AS INTEGER), @step_name, 'started', 'rds', 1, {now})
+        ON CONFLICT (key, seq) DO UPDATE
+          SET attempts = CASE WHEN events.state = 'started' THEN events.attempts + 1 ELSE events.attempts END,
+              updated_ms = EXCLUDED.updated_ms;
+
+      CREATE TEMP TABLE IF NOT EXISTS _ws_pick (s BIGINT, pay VARCHAR, aid VARCHAR);
+      DELETE FROM _ws_pick;
+      INSERT INTO _ws_pick
+        SELECT sig.seq, sig.payload_inline, sig.artifact_id
+        FROM signals sig
+        WHERE sig.key = @key AND sig.name = @signal_name AND NOT sig.consumed
+          AND EXISTS (
+            SELECT 1 FROM events e
+            WHERE e.key = @key AND e.seq = CAST(@seq AS INTEGER) AND e.state = 'started'
+          )
+        ORDER BY sig.seq ASC LIMIT 1;
+
+      UPDATE signals SET consumed = TRUE
+        WHERE key = @key AND name = @signal_name AND seq IN (SELECT s FROM _ws_pick);
+
+      UPDATE events
+        SET state = 'completed',
+            format = 'rds',
+            artifact_id = (SELECT aid FROM _ws_pick LIMIT 1),
+            value_inline = (SELECT pay FROM _ws_pick LIMIT 1),
+            error_msg = NULL,
+            updated_ms = {now}
+        WHERE key = @key AND seq = CAST(@seq AS INTEGER) AND state = 'started'
+          AND EXISTS (SELECT 1 FROM _ws_pick);
+
+      -- If still not completed, atomically suspend the run with zero race window!
+      DELETE FROM leases
+        WHERE key = @key AND pipe = {pipe}
+          AND EXISTS (
+            SELECT 1 FROM events e
+            WHERE e.key = @key AND e.seq = CAST(@seq AS INTEGER) AND e.state <> 'completed'
+          );
+      UPDATE runs
+        SET state = 'suspended',
+            epoch = epoch + 1,
+            wake_at_ms = NULL,
+            wait_signal = @signal_name,
+            updated_ms = {now}
+        WHERE key = @key
+          AND EXISTS (
+            SELECT 1 FROM events e
+            WHERE e.key = @key AND e.seq = CAST(@seq AS INTEGER) AND e.state <> 'completed'
+          );
+
+      -- Hold step artifact for read if completed and external
+      INSERT INTO holds (pipe, artifact_id, kind, created_ms)
+        SELECT {pipe}, e.artifact_id, 'read', {now}
+        FROM events e
+        WHERE e.key = @key AND e.seq = CAST(@seq AS INTEGER)
+          AND e.state = 'completed' AND e.artifact_id IS NOT NULL AND e.value_inline IS NULL
+        ON CONFLICT DO NOTHING;
+
+      SELECT to_json({
+        status: CASE WHEN e.state = 'completed' THEN 'completed' ELSE 'suspended' END,
+        artifact_id: e.artifact_id,
+        value_inline: e.value_inline
+      })
+      FROM events e
+      WHERE e.key = @key AND e.seq = CAST(@seq AS INTEGER);
+    ",
+
     # SUSPEND key epoch wake_at_ms wait_signal (releases lease, bumps epoch!)
     suspend = "
       SELECT error('tarshare_epoch_lost: Lease or epoch no longer valid for ' || @key)
@@ -633,34 +798,12 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
         SELECT @key, @name,
                COALESCE((SELECT MAX(seq) + 1 FROM signals WHERE key = @key AND name = @name), 1),
                NULLIF(@payload_inline, ''), NULLIF(@artifact_id, ''), FALSE, {now};
+      DELETE FROM holds WHERE pipe = {pipe} AND artifact_id = @artifact_id AND kind = 'upload';
       UPDATE runs
         SET state = 'runnable', wait_signal = NULL, wake_at_ms = NULL, updated_ms = {now}
         WHERE key = @key AND state = 'suspended'
           AND (wait_signal IS NULL OR wait_signal = @name);
       SELECT to_json({ok: true});
-    ",
-
-    # CONSUME_SIGNAL key name epoch (atomically pops oldest unconsumed signal if available)
-    consume_signal = "
-      SELECT error('tarshare_epoch_lost: Lease or epoch no longer valid for ' || @key)
-        WHERE NOT EXISTS (
-          SELECT 1 FROM runs r JOIN leases l ON l.key = r.key
-          WHERE r.key = @key AND r.state = 'running'
-            AND l.pipe = {pipe} AND r.epoch = CAST(@epoch AS BIGINT)
-        );
-      CREATE TEMP TABLE IF NOT EXISTS _sig_pick (s BIGINT);
-      DELETE FROM _sig_pick;
-      INSERT INTO _sig_pick
-        SELECT seq FROM signals
-        WHERE key = @key AND name = @name AND NOT consumed
-        ORDER BY seq ASC LIMIT 1;
-      UPDATE signals SET consumed = TRUE
-        WHERE key = @key AND name = @name AND seq IN (SELECT s FROM _sig_pick);
-      SELECT COALESCE(
-        (SELECT to_json({found: true, seq: seq, payload_inline: payload_inline, artifact_id: artifact_id})
-         FROM signals WHERE key = @key AND name = @name AND seq IN (SELECT s FROM _sig_pick) LIMIT 1),
-        to_json({found: false})
-      );
     ",
 
     # ABANDON key epoch (cleanly releases lease on caught R error -> state='runnable', epoch+1)
@@ -670,6 +813,8 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
         WHERE key = @key AND state = 'running'
           AND EXISTS (SELECT 1 FROM leases WHERE key = @key AND pipe = {pipe} AND epoch = CAST(@epoch AS BIGINT));
       DELETE FROM leases WHERE key = @key AND pipe = {pipe} AND epoch = CAST(@epoch AS BIGINT);
+      DELETE FROM holds WHERE pipe = {pipe} AND kind = 'upload';
+      DELETE FROM staged WHERE pipe = {pipe};
       SELECT to_json({ok: true});
     ",
 
@@ -711,6 +856,8 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
             AND l.pipe = {pipe} AND r.epoch = CAST(@epoch AS BIGINT)
         );
       DELETE FROM leases WHERE key = @key AND pipe = {pipe};
+      DELETE FROM holds WHERE pipe = {pipe} AND kind = 'upload';
+      DELETE FROM staged WHERE pipe = {pipe};
       UPDATE runs
         SET state = 'failed', epoch = epoch + 1, error_msg = @error_msg, updated_ms = {now}
         WHERE key = @key;
@@ -721,18 +868,6 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
     publish = "
       SELECT error('tarshare_cancelled: Run was cancelled: ' || @key)
         WHERE EXISTS (SELECT 1 FROM runs WHERE key = @key AND state = 'cancelled');
-
-      -- If already published, return winner with pin + read_hold!
-      INSERT INTO pins (owner, key, created_ms)
-        SELECT @owner, @key, {now}
-        WHERE @owner IS NOT NULL AND @owner <> ''
-          AND EXISTS (SELECT 1 FROM runs WHERE key = @key AND state = 'published')
-        ON CONFLICT DO NOTHING;
-      INSERT INTO holds (pipe, artifact_id, kind, created_ms)
-        SELECT {pipe}, r.artifact_id, 'read', {now}
-        FROM runs r
-        WHERE r.key = @key AND r.state = 'published' AND r.artifact_id IS NOT NULL AND r.result_inline IS NULL
-        ON CONFLICT DO NOTHING;
 
       -- Check artifact exists if non-inline and not already published
       SELECT error('tarshare_storage_error: Artifact is not committed: ' || @artifact_id)
@@ -748,6 +883,20 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
             WHERE r.key = @key AND r.state = 'running'
               AND l.pipe = {pipe} AND r.epoch = CAST(@epoch AS BIGINT)
           );
+
+      CREATE TEMP TABLE IF NOT EXISTS _pub_pre (was_pub BOOLEAN);
+      DELETE FROM _pub_pre;
+      INSERT INTO _pub_pre SELECT EXISTS (SELECT 1 FROM runs WHERE key = @key AND state = 'published');
+
+      -- Only place read_hold when another writer already published a different external artifact
+      INSERT INTO holds (pipe, artifact_id, kind, created_ms)
+        SELECT {pipe}, r.artifact_id, 'read', {now}
+        FROM runs r
+        WHERE (SELECT was_pub FROM _pub_pre LIMIT 1)
+          AND r.key = @key AND r.state = 'published'
+          AND r.artifact_id IS NOT NULL AND r.result_inline IS NULL
+          AND r.artifact_id IS DISTINCT FROM NULLIF(@artifact_id, '')
+        ON CONFLICT DO NOTHING;
 
       UPDATE runs
         SET state = 'published',
@@ -777,7 +926,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
 
       SELECT to_json({
         state: state,
-        won: (artifact_id IS NOT DISTINCT FROM NULLIF(@artifact_id, '')),
+        won: (NOT (SELECT was_pub FROM _pub_pre LIMIT 1)) OR (artifact_id IS NOT DISTINCT FROM NULLIF(@artifact_id, '')),
         artifact_id: artifact_id,
         format: format,
         result_inline: result_inline,
@@ -787,6 +936,8 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
 
     # HAVE_ARTIFACT: checks existence and atomically places an upload_hold if present!
     have_artifact = "
+      SELECT error('tarshare_storage_error: Invalid artifact_id')
+        WHERE @artifact_id IS NULL OR NOT regexp_matches(@artifact_id, '^[0-9a-f]{64}$');
       INSERT INTO holds (pipe, artifact_id, kind, created_ms)
         SELECT {pipe}, id, 'upload', {now}
         FROM artifacts WHERE id = @artifact_id
@@ -798,25 +949,56 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
       });
     ",
 
-    # COMMIT_ARTIFACT (direct obj_put_file fast path: verifies blob in ts_blobs via ducknng_obj_stat!)
-    commit_artifact = "
-      CREATE TEMP TABLE IF NOT EXISTS _ca_st (ok BOOLEAN, sz BIGINT);
+    # COMMIT_ARTIFACT: server derives obj_key from validated SHA-256 artifact_id & verifies blob!
+    commit_artifact = if (!obj_is_s3) {
+      "
+      SELECT error('tarshare_storage_error: Invalid artifact_id')
+        WHERE @artifact_id IS NULL OR NOT regexp_matches(@artifact_id, '^[0-9a-f]{64}$');
+      CREATE TEMP TABLE IF NOT EXISTS _ca_st (ok BOOLEAN, sz BIGINT, sha VARCHAR);
       DELETE FROM _ca_st;
       INSERT INTO _ca_st
-        SELECT s.exists, s.size FROM (SELECT ducknng_obj_stat('{obj}', @obj_key) AS s);
-      SELECT error('tarshare_storage_error: Object missing in blob store: ' || @obj_key)
+        SELECT s.exists, s.size,
+               CASE WHEN s.exists THEN ducknng_vfs_sha256('{obj_root}/blobs/' || substr(@artifact_id, 1, 2) || '/' || @artifact_id).sha256 ELSE '' END
+        FROM (SELECT ducknng_obj_stat('{obj}', 'blobs/' || substr(@artifact_id, 1, 2) || '/' || @artifact_id) AS s);
+      SELECT error('tarshare_storage_error: Object missing in blob store: ' || @artifact_id)
         WHERE NOT EXISTS (SELECT 1 FROM _ca_st WHERE ok);
+      SELECT error('tarshare_storage_error: Object SHA-256 mismatch on commit: ' || @artifact_id)
+        WHERE EXISTS (SELECT 1 FROM _ca_st WHERE sha <> @artifact_id);
       INSERT INTO artifacts (id, obj_key, size_bytes, format, created_ms)
-        SELECT @artifact_id, @obj_key, (SELECT sz FROM _ca_st LIMIT 1), COALESCE(@format, 'rds'), {now}
+        SELECT @artifact_id, 'blobs/' || substr(@artifact_id, 1, 2) || '/' || @artifact_id,
+               (SELECT sz FROM _ca_st LIMIT 1), COALESCE(@format, 'rds'), {now}
         ON CONFLICT DO NOTHING;
       INSERT INTO holds (pipe, artifact_id, kind, created_ms)
         VALUES ({pipe}, @artifact_id, 'upload', {now})
         ON CONFLICT DO NOTHING;
       SELECT to_json({committed: true, artifact_id: @artifact_id});
-    ",
+      "
+    } else {
+      "
+      SELECT error('tarshare_storage_error: Invalid artifact_id')
+        WHERE @artifact_id IS NULL OR NOT regexp_matches(@artifact_id, '^[0-9a-f]{64}$');
+      CREATE TEMP TABLE IF NOT EXISTS _ca_st (ok BOOLEAN, sz BIGINT);
+      DELETE FROM _ca_st;
+      INSERT INTO _ca_st
+        SELECT s.exists, s.size
+        FROM (SELECT ducknng_obj_stat('{obj}', 'blobs/' || substr(@artifact_id, 1, 2) || '/' || @artifact_id) AS s);
+      SELECT error('tarshare_storage_error: Object missing in blob store: ' || @artifact_id)
+        WHERE NOT EXISTS (SELECT 1 FROM _ca_st WHERE ok);
+      INSERT INTO artifacts (id, obj_key, size_bytes, format, created_ms)
+        SELECT @artifact_id, 'blobs/' || substr(@artifact_id, 1, 2) || '/' || @artifact_id,
+               (SELECT sz FROM _ca_st LIMIT 1), COALESCE(@format, 'rds'), {now}
+        ON CONFLICT DO NOTHING;
+      INSERT INTO holds (pipe, artifact_id, kind, created_ms)
+        VALUES ({pipe}, @artifact_id, 'upload', {now})
+        ON CONFLICT DO NOTHING;
+      SELECT to_json({committed: true, artifact_id: @artifact_id});
+      "
+    },
 
     # PUT_CHUNK: relay chunk upload (body in $2 BLOB)
     put_chunk = "
+      SELECT error('tarshare_storage_error: Invalid artifact_id')
+        WHERE @artifact_id IS NULL OR NOT regexp_matches(@artifact_id, '^[0-9a-f]{64}$');
       INSERT INTO staged (pipe, artifact_id, seq, bytes)
         VALUES ({pipe}, @artifact_id, CAST(@seq AS INTEGER), $2)
         ON CONFLICT (pipe, artifact_id, seq) DO UPDATE SET bytes = EXCLUDED.bytes;
@@ -826,8 +1008,10 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
       SELECT to_json({ok: true});
     ",
 
-    # PUT_COMMIT: assemble staged chunks -> ducknng_obj_put('ts_blobs', obj_key, body, '*', NULL) + verify SHA-256!
+    # PUT_COMMIT: assemble staged chunks -> server-derived obj_key + SHA-256 verification!
     put_commit = "
+      SELECT error('tarshare_storage_error: Invalid artifact_id')
+        WHERE @artifact_id IS NULL OR NOT regexp_matches(@artifact_id, '^[0-9a-f]{64}$');
       CREATE TEMP TABLE IF NOT EXISTS _pc_body (b BLOB, sha VARCHAR, sz BIGINT);
       DELETE FROM _pc_body;
       INSERT INTO _pc_body
@@ -845,29 +1029,140 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
       DELETE FROM _pc_put;
       INSERT INTO _pc_put
         SELECT r.ok, r.conflict
-        FROM (SELECT ducknng_obj_put('{obj}', @obj_key, (SELECT b FROM _pc_body LIMIT 1), '*', NULL) AS r);
-      SELECT error('tarshare_storage_error: Blob store put failed for ' || @obj_key)
+        FROM (
+          SELECT ducknng_obj_put(
+            '{obj}', 'blobs/' || substr(@artifact_id, 1, 2) || '/' || @artifact_id,
+            (SELECT b FROM _pc_body LIMIT 1), '*', NULL
+          ) AS r
+        );
+      SELECT error('tarshare_storage_error: Blob store put failed for ' || @artifact_id)
         WHERE NOT EXISTS (SELECT 1 FROM _pc_put WHERE ok OR conflict);
 
       INSERT INTO artifacts (id, obj_key, size_bytes, format, created_ms)
-        SELECT @artifact_id, @obj_key, (SELECT sz FROM _pc_body LIMIT 1), COALESCE(@format, 'rds'), {now}
+        SELECT @artifact_id, 'blobs/' || substr(@artifact_id, 1, 2) || '/' || @artifact_id,
+               (SELECT sz FROM _pc_body LIMIT 1), COALESCE(@format, 'rds'), {now}
         ON CONFLICT DO NOTHING;
       DELETE FROM staged WHERE pipe = {pipe} AND artifact_id = @artifact_id;
       SELECT to_json({committed: true, artifact_id: @artifact_id});
     ",
 
-    # GET_CHUNK: relay chunk download (returns raw BLOB in reply body!)
+    # GET_CHUNK: relay chunk download using validated server-derived obj_key
     get_chunk = if (!obj_is_s3) {
       "
+      SELECT error('tarshare_storage_error: Invalid artifact_id')
+        WHERE @artifact_id IS NULL OR NOT regexp_matches(@artifact_id, '^[0-9a-f]{64}$');
+      SELECT error('tarshare_storage_error: Artifact not found: ' || @artifact_id)
+        WHERE NOT EXISTS (SELECT 1 FROM artifacts WHERE id = @artifact_id);
       SELECT ducknng_vfs_read(
-        '{obj_root}/' || (SELECT obj_key FROM artifacts WHERE id = @artifact_id),
+        '{obj_root}/blobs/' || substr(@artifact_id, 1, 2) || '/' || @artifact_id,
         CAST(@offset AS BIGINT),
         CAST(@length AS BIGINT)
       );
       "
     } else {
       "
-      SELECT (ducknng_obj_get('{obj}', (SELECT obj_key FROM artifacts WHERE id = @artifact_id)).body)[
+      SELECT error('tarshare_storage_error: Invalid artifact_id')
+        WHERE @artifact_id IS NULL OR NOT regexp_matches(@artifact_id, '^[0-9a-f]{64}$');
+      SELECT error('tarshare_storage_error: Artifact not found: ' || @artifact_id)
+        WHERE NOT EXISTS (SELECT 1 FROM artifacts WHERE id = @artifact_id);
+      SELECT (ducknng_obj_get('{obj}', 'blobs/' || substr(@artifact_id, 1, 2) || '/' || @artifact_id).body)[
+        (CAST(@offset AS BIGINT) + 1) : (CAST(@offset AS BIGINT) + CAST(@length AS BIGINT))
+      ];
+      "
+    },
+
+    # Dedicated targets CAS repository verbs (keyed by targets key, isolated from run-GC!)
+    cas_commit = "
+      SELECT error('tarshare_storage_error: Invalid CAS key')
+        WHERE @key IS NULL OR NOT regexp_matches(@key, '^[A-Za-z0-9._-]+$') OR length(@key) < 2;
+      CREATE TEMP TABLE IF NOT EXISTS _cc_st (ok BOOLEAN, sz BIGINT);
+      DELETE FROM _cc_st;
+      INSERT INTO _cc_st
+        SELECT s.exists, s.size
+        FROM (SELECT ducknng_obj_stat('{obj}', 'cas/' || substr(@key, 1, 2) || '/' || @key) AS s);
+      SELECT error('tarshare_storage_error: CAS object missing: ' || @key)
+        WHERE NOT EXISTS (SELECT 1 FROM _cc_st WHERE ok);
+      INSERT INTO cas_objects (key, obj_key, size_bytes, created_ms)
+        SELECT @key, 'cas/' || substr(@key, 1, 2) || '/' || @key, (SELECT sz FROM _cc_st LIMIT 1), {now}
+        ON CONFLICT DO NOTHING;
+      SELECT to_json({committed: true, key: @key});
+    ",
+
+    cas_put_chunk = "
+      SELECT error('tarshare_storage_error: Invalid CAS key')
+        WHERE @key IS NULL OR NOT regexp_matches(@key, '^[A-Za-z0-9._-]+$') OR length(@key) < 2;
+      INSERT INTO cas_staged (pipe, key, seq, bytes)
+        VALUES ({pipe}, @key, CAST(@seq AS INTEGER), $2)
+        ON CONFLICT (pipe, key, seq) DO UPDATE SET bytes = EXCLUDED.bytes;
+      SELECT to_json({ok: true});
+    ",
+
+    cas_put_commit = "
+      SELECT error('tarshare_storage_error: Invalid CAS key')
+        WHERE @key IS NULL OR NOT regexp_matches(@key, '^[A-Za-z0-9._-]+$') OR length(@key) < 2;
+      CREATE TEMP TABLE IF NOT EXISTS _cpc_body (b BLOB, sz BIGINT);
+      DELETE FROM _cpc_body;
+      INSERT INTO _cpc_body
+        SELECT joined, octet_length(joined)
+        FROM (
+          SELECT list_reduce(list(bytes ORDER BY seq), lambda x, y: x || y) AS joined
+          FROM cas_staged WHERE pipe = {pipe} AND key = @key
+        ) WHERE joined IS NOT NULL;
+      SELECT error('tarshare_storage_error: No staged CAS chunks for ' || @key)
+        WHERE NOT EXISTS (SELECT 1 FROM _cpc_body);
+      CREATE TEMP TABLE IF NOT EXISTS _cpc_put (ok BOOLEAN, conflict BOOLEAN);
+      DELETE FROM _cpc_put;
+      INSERT INTO _cpc_put
+        SELECT r.ok, r.conflict
+        FROM (
+          SELECT ducknng_obj_put(
+            '{obj}', 'cas/' || substr(@key, 1, 2) || '/' || @key,
+            (SELECT b FROM _cpc_body LIMIT 1), '*', NULL
+          ) AS r
+        );
+      SELECT error('tarshare_storage_error: CAS blob put failed for ' || @key)
+        WHERE NOT EXISTS (SELECT 1 FROM _cpc_put WHERE ok OR conflict);
+      INSERT INTO cas_objects (key, obj_key, size_bytes, created_ms)
+        SELECT @key, 'cas/' || substr(@key, 1, 2) || '/' || @key, (SELECT sz FROM _cpc_body LIMIT 1), {now}
+        ON CONFLICT DO NOTHING;
+      DELETE FROM cas_staged WHERE pipe = {pipe} AND key = @key;
+      SELECT to_json({committed: true, key: @key});
+    ",
+
+    cas_stat = "
+      SELECT error('tarshare_storage_error: Invalid CAS key')
+        WHERE @key IS NULL OR NOT regexp_matches(@key, '^[A-Za-z0-9._-]+$') OR length(@key) < 2;
+      SELECT to_json({
+        exists: EXISTS (SELECT 1 FROM cas_objects WHERE key = @key),
+        size_bytes: COALESCE((SELECT size_bytes FROM cas_objects WHERE key = @key), 0)
+      });
+    ",
+
+    cas_list = "
+      SELECT COALESCE(to_json(list(c.key)), '[]')
+      FROM cas_objects c
+      WHERE c.key IN (SELECT unnest(CAST(json_extract($1, '$.keys') AS VARCHAR[])));
+    ",
+
+    cas_get_chunk = if (!obj_is_s3) {
+      "
+      SELECT error('tarshare_storage_error: Invalid CAS key')
+        WHERE @key IS NULL OR NOT regexp_matches(@key, '^[A-Za-z0-9._-]+$') OR length(@key) < 2;
+      SELECT error('tarshare_storage_error: CAS object not found: ' || @key)
+        WHERE NOT EXISTS (SELECT 1 FROM cas_objects WHERE key = @key);
+      SELECT ducknng_vfs_read(
+        '{obj_root}/cas/' || substr(@key, 1, 2) || '/' || @key,
+        CAST(@offset AS BIGINT),
+        CAST(@length AS BIGINT)
+      );
+      "
+    } else {
+      "
+      SELECT error('tarshare_storage_error: Invalid CAS key')
+        WHERE @key IS NULL OR NOT regexp_matches(@key, '^[A-Za-z0-9._-]+$') OR length(@key) < 2;
+      SELECT error('tarshare_storage_error: CAS object not found: ' || @key)
+        WHERE NOT EXISTS (SELECT 1 FROM cas_objects WHERE key = @key);
+      SELECT (ducknng_obj_get('{obj}', 'cas/' || substr(@key, 1, 2) || '/' || @key).body)[
         (CAST(@offset AS BIGINT) + 1) : (CAST(@offset AS BIGINT) + CAST(@length AS BIGINT))
       ];
       "
@@ -901,10 +1196,12 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
       FROM events WHERE key = @key;
     ",
 
-    # Retention & Pin Sync
+    # Retention & Pin Sync (PinsHold: only pin published runs)
     retain = "
       INSERT INTO pins (owner, key, created_ms)
-        SELECT @owner, unnest(CAST(json_extract($1, '$.keys') AS VARCHAR[])), {now}
+        SELECT @owner, k, {now}
+        FROM (SELECT unnest(CAST(json_extract($1, '$.keys') AS VARCHAR[])) AS k)
+        WHERE EXISTS (SELECT 1 FROM runs WHERE runs.key = k AND runs.state = 'published')
         ON CONFLICT DO NOTHING;
       SELECT to_json({ok: true});
     ",
@@ -976,21 +1273,29 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
           UNION SELECT artifact_id FROM staged
         );
 
-      CREATE TEMP TABLE IF NOT EXISTS _gc_del (n BIGINT);
-      DELETE FROM _gc_del;
-      INSERT INTO _gc_del
-        SELECT COALESCE(SUM(CASE WHEN ducknng_obj_delete('{obj}', obj_key).deleted THEN 1 ELSE 0 END), 0)
-        FROM _gc_arts
-        WHERE NOT CAST(@dry_run AS BOOLEAN);
-      DELETE FROM artifacts WHERE NOT CAST(@dry_run AS BOOLEAN) AND id IN (SELECT id FROM _gc_arts);
+      CREATE TEMP TABLE IF NOT EXISTS _gc_del_ids (id VARCHAR, size_bytes BIGINT);
+      DELETE FROM _gc_del_ids;
+      INSERT INTO _gc_del_ids
+        SELECT id, size_bytes
+        FROM (
+          SELECT id, size_bytes, ducknng_obj_delete('{obj}', obj_key) AS d
+          FROM _gc_arts
+          WHERE NOT CAST(@dry_run AS BOOLEAN)
+        )
+        WHERE d.deleted OR NOT d.conflict;
+      DELETE FROM artifacts WHERE NOT CAST(@dry_run AS BOOLEAN) AND id IN (SELECT id FROM _gc_del_ids);
 
       SELECT to_json({
         evicted_runs: (SELECT COUNT(*) FROM _gc_evict WHERE NOT is_open),
         reaped_open_runs: (SELECT COUNT(*) FROM _gc_evict WHERE is_open),
-        deleted_artifacts: (SELECT COUNT(*) FROM _gc_arts),
-        freed_bytes: COALESCE((SELECT SUM(size_bytes) FROM _gc_arts), 0),
-        retained_runs: (SELECT COUNT(*) FROM runs WHERE state = 'published'),
-        retained_bytes: COALESCE((SELECT SUM(size_bytes) FROM runs WHERE state = 'published'), 0),
+        deleted_artifacts: CASE WHEN CAST(@dry_run AS BOOLEAN)
+          THEN (SELECT COUNT(*) FROM _gc_arts)
+          ELSE (SELECT COUNT(*) FROM _gc_del_ids) END,
+        freed_bytes: CASE WHEN CAST(@dry_run AS BOOLEAN)
+          THEN COALESCE((SELECT SUM(size_bytes) FROM _gc_arts), 0)
+          ELSE COALESCE((SELECT SUM(size_bytes) FROM _gc_del_ids), 0) END,
+        retained_runs: (SELECT COUNT(*) FROM runs WHERE state = 'published' AND key NOT IN (SELECT key FROM _gc_evict)),
+        retained_bytes: COALESCE((SELECT SUM(size_bytes) FROM runs WHERE state = 'published' AND key NOT IN (SELECT key FROM _gc_evict)), 0),
         dry_run: CAST(@dry_run AS BOOLEAN)
       });
     ")
@@ -1007,6 +1312,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
     DELETE FROM leases WHERE pipe NOT IN {live};
     DELETE FROM holds WHERE pipe NOT IN {live};
     DELETE FROM staged WHERE pipe NOT IN {live};
+    DELETE FROM cas_staged WHERE pipe NOT IN {live};
   ")
 
   wake_timers <- fill(wake_sql)
@@ -1014,7 +1320,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
     DELETE FROM artifacts
       WHERE id NOT IN (", ref_artifacts, ")
         AND ({now} - created_ms) > 60000
-        AND ducknng_obj_delete('{obj}', obj_key).deleted IS NOT NULL;
+        AND ducknng_obj_delete('{obj}', obj_key).deleted = TRUE;
   "))
 
   list(

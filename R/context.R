@@ -79,10 +79,19 @@ tarshare_file <- function(paths) {
     if (!file.exists(p)) {
       tarshare_storage_error(paste("Input file does not exist:", p))
     }
+    rl_top <- Sys.readlink(p)
+    if (!is.na(rl_top) && nzchar(rl_top)) {
+      tarshare_storage_error(paste("Symlinks are not permitted in tarshare_file():", p))
+    }
     if (dir.exists(p)) {
       root <- normalizePath(p, winslash = "/", mustWork = TRUE)
       subs <- sort(list.files(root, recursive = TRUE, all.files = TRUE, no.. = TRUE))
-      members <- subs[!dir.exists(file.path(root, subs))]
+      full_subs <- file.path(root, subs)
+      rls <- Sys.readlink(full_subs)
+      if (any(!is.na(rls) & nzchar(rls))) {
+        tarshare_storage_error(paste("Symlinks are not permitted inside tarshare_file() directory:", p))
+      }
+      members <- subs[!dir.exists(full_subs)]
       hashes <- vapply(file.path(root, members), tarshare_vfs_sha256_file, character(1L))
       digest::digest(list(dir = TRUE, members = members, hashes = unname(hashes)), algo = "sha256")
     } else {

@@ -34,6 +34,8 @@
 #'   (default `262144L` = 256 KiB).
 #' @param mirror_max_bytes Maximum total bytes retained in the local client
 #'   mirror before automatic LRU pruning (default `Inf`).
+#' @param insecure Allow plain `tcp://` connections to non-loopback hosts
+#'   (default `FALSE`).
 #' @return A `tarshare_store` object.
 #' @export
 tarshare_connect <- function(target,
@@ -44,13 +46,15 @@ tarshare_connect <- function(target,
                              timeout = 30,
                              lease_ttl = 60,
                              inline_max_bytes = TARSHARE_INLINE_MAX,
-                             mirror_max_bytes = Inf) {
+                             mirror_max_bytes = Inf,
+                             insecure = FALSE) {
   if (inherits(target, "tarshare_server")) {
     target <- target$url
   }
   tarshare_string(target, "target")
   tarshare_seconds(timeout, "timeout", positive = TRUE)
   tarshare_seconds(lease_ttl, "lease_ttl", positive = TRUE)
+  tarshare_flag(insecure, "insecure")
   inline_max_bytes <- tarshare_count(inline_max_bytes, "inline_max_bytes", min = 0L)
   mirror_max_bytes <- tarshare_bytes_limit(mirror_max_bytes, "mirror_max_bytes")
   if (!is.null(owner)) tarshare_string(owner, "owner")
@@ -59,7 +63,7 @@ tarshare_connect <- function(target,
   is_s3 <- grepl("^s3://", target, ignore.case = TRUE)
 
   if (is_rpc) {
-    tarshare_url_check(target, tls, insecure = TRUE)
+    tarshare_url_check(target, tls, insecure = insecure)
     if (is.null(mirror)) {
       mirror <- file.path(tools::R_user_dir("tarshare", "cache"),
                           paste0("mirror-", substr(digest::digest(target, algo = "sha256"), 1L, 12L)))
@@ -67,6 +71,17 @@ tarshare_connect <- function(target,
     tarshare_mkdir(mirror)
     mirror <- normalizePath(mirror, winslash = "/")
     con <- Rducknng::rducknng_connect()
+    connected <- FALSE
+    sock <- NULL
+    on.exit({
+      if (!connected && DBI::dbIsValid(con)) {
+        if (!is.null(sock)) {
+          try(DBI::dbGetQuery(con, sprintf("SELECT ducknng_close_socket(%s::UBIGINT)",
+                                           format(sock, scientific = FALSE))), silent = TRUE)
+        }
+        try(DBI::dbDisconnect(con, shutdown = TRUE), silent = TRUE)
+      }
+    }, add = TRUE)
     tls_id <- if (is.null(tls)) 0 else tarshare_tls_config(con, tls, server = FALSE)
     sock <- tarshare_dial_req(con, target, timeout, tls_id)
 
@@ -78,6 +93,9 @@ tarshare_connect <- function(target,
         con = con,
         socket_id = sock,
         tls_id = tls_id,
+        tls = tls,
+        obj_options = obj_options,
+        insecure = insecure,
         mirror = mirror,
         mirror_max_bytes = mirror_max_bytes,
         owner = owner,
@@ -96,9 +114,19 @@ tarshare_connect <- function(target,
     store$obj_root <- info$obj_root
     store$obj_is_s3 <- isTRUE(info$obj_is_s3)
 
-    # Enable direct ducknng_obj_* fast path if client can access the server's blob store directly
+    # Enable direct ducknng_obj_* fast path only when S3 options are given or the local
+    # blob directory carries the server's matching .tarshare-instance token.
     if (!is.null(store$obj_root) && nzchar(store$obj_root)) {
-      can_direct <- if (store$obj_is_s3) !is.null(obj_options) else dir.exists(store$obj_root)
+      can_direct <- if (store$obj_is_s3) {
+        !is.null(obj_options)
+      } else {
+        inst_file <- file.path(store$obj_root, ".tarshare-instance")
+        dir.exists(store$obj_root) &&
+          !is.null(info$instance_token) && nzchar(info$instance_token) &&
+          file.exists(inst_file) &&
+          identical(tryCatch(readLines(inst_file, n = 1L, warn = FALSE), error = function(e) ""),
+                    info$instance_token)
+      }
       if (can_direct) {
         dname <- tarshare_next_obj_name("ts_direct")
         ok_reg <- tryCatch({
@@ -114,6 +142,7 @@ tarshare_connect <- function(target,
         if (ok_reg) store$direct_obj_name <- dname
       }
     }
+    connected <- TRUE
     return(store)
   }
 
@@ -135,6 +164,12 @@ tarshare_connect <- function(target,
   mirror <- normalizePath(mirror, winslash = "/")
 
   con <- Rducknng::rducknng_connect()
+  connected <- FALSE
+  on.exit({
+    if (!connected && DBI::dbIsValid(con)) {
+      try(DBI::dbDisconnect(con, shutdown = TRUE), silent = TRUE)
+    }
+  }, add = TRUE)
   obj_name <- tarshare_next_obj_name("ts_obj")
   if (is.null(obj_options)) {
     DBI::dbGetQuery(con, "SELECT ducknng_obj_register(?, ?)", params = list(obj_name, obj_root))
@@ -142,6 +177,7 @@ tarshare_connect <- function(target,
     opts_json <- as.character(jsonlite::toJSON(obj_options, auto_unbox = TRUE))
     DBI::dbGetQuery(con, "SELECT ducknng_obj_register(?, ?, ?)", params = list(obj_name, obj_root, opts_json))
   }
+  connected <- TRUE
 
   structure(
     list(
@@ -152,6 +188,9 @@ tarshare_connect <- function(target,
       obj_name = obj_name,
       obj_root = obj_root,
       obj_is_s3 = is_s3,
+      obj_options = obj_options,
+      tls = tls,
+      insecure = insecure,
       direct_obj_name = obj_name,
       mirror = mirror,
       mirror_max_bytes = mirror_max_bytes,
@@ -231,7 +270,10 @@ tarshare_use_store <- function(store = NULL) {
 tarshare_default_store <- function() {
   st <- .tarshare_state$default_store
   if (!is.null(st)) return(st)
-  env_target <- Sys.getenv("TARSHARE_URL", unset = Sys.getenv("TARSHARE_STORE", unset = ""))
+  env_target <- Sys.getenv("TARSHARE_URL", unset = "")
+  if (!nzchar(env_target)) {
+    env_target <- Sys.getenv("TARSHARE_STORE", unset = "")
+  }
   if (nzchar(env_target)) {
     env_mirror <- Sys.getenv("TARSHARE_MIRROR", unset = "")
     env_owner <- Sys.getenv("TARSHARE_OWNER", unset = "")
@@ -277,7 +319,7 @@ tarshare_dial_req <- function(con, url, timeout, tls_id) {
     con,
     sprintf(
       "SELECT ducknng_dial_socket(%s::UBIGINT, ?, %d, %s::UBIGINT) AS r",
-      format(sock, scientific = FALSE), as.integer(timeout * 1000), format(tls_id, scientific = FALSE)
+      format(sock, scientific = FALSE), tarshare_timeout_ms(timeout), format(tls_id, scientific = FALSE)
     ),
     params = list(url)
   )$r
@@ -300,7 +342,7 @@ tarshare_store_call <- function(store, verb, params = list(), body = NULL, raw_r
     as.character(jsonlite::toJSON(params, auto_unbox = TRUE, null = "null", digits = NA))
   }
   method <- paste0("ts_", verb)
-  timeout_ms <- as.integer(store$timeout * 1000)
+  timeout_ms <- tarshare_timeout_ms(store$timeout)
   con <- store$con
   sock_str <- format(store$socket_id, scientific = FALSE)
 
@@ -317,14 +359,14 @@ tarshare_store_call <- function(store, verb, params = list(), body = NULL, raw_r
     DBI::dbGetQuery(
       con,
       sprintf(
-        "SELECT ducknng_request_socket_raw(%s::UBIGINT, ducknng_encode_rpc_body_call(?, ?, %s), %d) AS f",
-        sock_str, tarshare_sql_blob(body), timeout_ms
+        "SELECT ducknng_request_socket_raw(%s::UBIGINT, ducknng_encode_rpc_body_call(?, ?, ?), %d) AS f",
+        sock_str, timeout_ms
       ),
-      params = list(method, payload_json)
+      params = list(method, payload_json, list(body))
     )$f[[1L]]
   }
 
-  dec <- DBI::dbGetQuery(con, paste0("SELECT * FROM ducknng_decode_frame(", tarshare_sql_blob(frame), ")"))
+  dec <- DBI::dbGetQuery(con, "SELECT * FROM ducknng_decode_frame(?)", params = list(list(frame)))
   if (identical(dec$type_name[[1L]], "error") || dec$status[[1L]] != 0L || !isTRUE(dec$ok[[1L]])) {
     err_txt <- dec$error[[1L]]
     if (is.na(err_txt) || !nzchar(err_txt)) err_txt <- dec$payload_text[[1L]]
@@ -376,18 +418,23 @@ tarshare_store_upload_artifact <- function(store, packed) {
     }
   }
 
-  # Relay path: stream 4 MiB chunks via NNG RPC -> server ducknng_obj_put
+  # Relay path: stream 4 MiB chunks via NNG RPC -> server ducknng_obj_put (handles 0-byte files!)
   in_con <- file(packed$file_path, "rb")
   on.exit(close(in_con), add = TRUE)
   seq_i <- 0L
   repeat {
     buf <- readBin(in_con, what = "raw", n = TARSHARE_CHUNK_BYTES)
-    if (length(buf) == 0L) break
+    if (length(buf) == 0L) {
+      if (seq_i == 0L) {
+        tarshare_store_call(store, "put_chunk", list(artifact_id = aid, seq = 0L), body = raw(0L))
+      }
+      break
+    }
     tarshare_store_call(store, "put_chunk", list(artifact_id = aid, seq = seq_i), body = buf)
     seq_i <- seq_i + 1L
   }
   tarshare_store_call(store, "put_commit", list(
-    artifact_id = aid, obj_key = obj_key, format = packed$format
+    artifact_id = aid, format = packed$format
   ))
   invisible(aid)
 }
@@ -413,11 +460,12 @@ tarshare_store_fetch_result <- function(store, format, artifact_id = NULL,
 
   # Check local mirror hit first for format = "file"
   if (identical(format, "file")) {
+    tarshare_valid_sha256(artifact_id)
     prefix <- substr(artifact_id, 1L, 2L)
     dest_dir <- file.path(store$mirror, prefix, artifact_id)
     ready_file <- file.path(dest_dir, ".tarshare-ready")
     if (file.exists(ready_file)) {
-      rels <- readLines(ready_file, warn = FALSE)
+      rels <- tarshare_read_ready_file(ready_file)
       tarshare_mirror_touch(dest_dir)
       return(normalizePath(file.path(dest_dir, rels), winslash = "/", mustWork = FALSE))
     }

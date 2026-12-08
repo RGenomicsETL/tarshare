@@ -11,6 +11,7 @@ tarshare_dispatch(
   store = NULL,
   format = c("rds", "file"),
   owner = NULL,
+  context = NULL,
   key = NULL,
   parent = NULL
 )
@@ -40,6 +41,8 @@ tarshare_start(
 
 \item{owner}{Optional retention owner string.}
 
+\item{context}{Optional \code{\link[=tarshare_context]{tarshare_context()}} object.}
+
 \item{key}{Optional explicit run key.}
 
 \item{parent}{Optional parent run key or handle (defaults to active run when nested).}
@@ -49,8 +52,6 @@ tarshare_start(
 \item{inputs}{Optional named list of explicit inputs for \code{tarshare_start()}.}
 
 \item{seed}{Optional integer RNG seed.}
-
-\item{context}{Optional \code{\link[=tarshare_context]{tarshare_context()}} object.}
 
 \item{profile}{Key profile: \code{"portable"} (default) or \code{"strict"}.}
 

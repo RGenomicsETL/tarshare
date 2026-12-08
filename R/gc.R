@@ -29,7 +29,9 @@ tarshare_owner <- function(id = NULL) {
 #' @return Result list from the store, invisibly.
 #' @export
 tarshare_retain <- function(store, keys, owner = NULL) {
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
   eff_owner <- owner %||% st$owner
   tarshare_string(eff_owner, "owner")
   if (!is.character(keys) || anyNA(keys)) stop("keys must be a character vector without NA.", call. = FALSE)
@@ -41,7 +43,9 @@ tarshare_retain <- function(store, keys, owner = NULL) {
 #' @rdname tarshare_retain
 #' @export
 tarshare_release <- function(store, owner = NULL, keys = NULL) {
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
   eff_owner <- owner %||% st$owner
   tarshare_string(eff_owner, "owner")
   if (!is.null(keys)) {
@@ -54,7 +58,9 @@ tarshare_release <- function(store, owner = NULL, keys = NULL) {
 #' @rdname tarshare_retain
 #' @export
 tarshare_sync_pins <- function(store, keys, owner = NULL) {
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
   eff_owner <- owner %||% st$owner
   tarshare_string(eff_owner, "owner")
   if (!is.character(keys) || anyNA(keys)) stop("keys must be a character vector without NA.", call. = FALSE)
@@ -65,7 +71,9 @@ tarshare_sync_pins <- function(store, keys, owner = NULL) {
 #' @rdname tarshare_retain
 #' @export
 tarshare_sync_targets <- function(store = NULL, targets_store = "_targets", owner = NULL) {
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
   eff_owner <- owner %||% st$owner
   tarshare_string(eff_owner, "owner")
   meta_file <- file.path(targets_store, "meta", "meta")
@@ -74,14 +82,22 @@ tarshare_sync_targets <- function(store = NULL, targets_store = "_targets", owne
   }
   meta <- targets::tar_meta(store = targets_store)
   keys <- character()
-  if (is.data.frame(meta) && "data" %in% names(meta)) {
-    # Match keys stored in tarshare runs or tracked in targets pin file
+  if (is.data.frame(meta) && "name" %in% names(meta)) {
+    live_targets <- meta$name
+    pin_dir <- file.path(targets_store, "tarshare_pins")
+    if (dir.exists(pin_dir)) {
+      pfiles <- list.files(pin_dir, pattern = "\\.pin$", full.names = TRUE)
+      for (pf in pfiles) {
+        ln <- tryCatch(readLines(pf, n = 2L, warn = FALSE), error = function(e) character())
+        if (length(ln) == 2L && ln[[1L]] %in% live_targets && nzchar(ln[[2L]])) {
+          keys <- c(keys, ln[[2L]])
+        }
+      }
+    }
     pin_log <- file.path(targets_store, "tarshare_pins.txt")
     if (file.exists(pin_log)) {
       lines <- readLines(pin_log, warn = FALSE)
-      # Each line is "target_name\tkey"
       parts <- strsplit(lines, "\t", fixed = TRUE)
-      live_targets <- meta$name
       for (p in parts) {
         if (length(p) == 2L && p[[1L]] %in% live_targets && nzchar(p[[2L]])) {
           keys <- c(keys, p[[2L]])
@@ -111,6 +127,9 @@ tarshare_sync_targets <- function(store = NULL, targets_store = "_targets", owne
 #'   (default `Inf`).
 #' @param run_ttl Maximum age in seconds for unleased non-published runs before
 #'   reaping (default `86400`).
+#' @param grace Minimum age in seconds before sweeping unreferenced blobs on
+#'   serverless object stores, protecting concurrent in-flight uploads
+#'   (default `0`).
 #' @param dry_run If `TRUE`, report what would be collected without deleting.
 #' @return A named list summarizing `evicted_runs`, `reaped_open_runs`,
 #'   `deleted_artifacts`, `freed_bytes`, `retained_runs`, `retained_bytes`, and
@@ -120,17 +139,22 @@ tarshare_collect <- function(store = NULL,
                              max_bytes = 0,
                              max_age = Inf,
                              run_ttl = 86400,
+                             grace = 0,
                              dry_run = FALSE) {
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
   max_bytes <- tarshare_bytes_limit(max_bytes, "max_bytes")
   tarshare_seconds(max_age, "max_age", allow_inf = TRUE)
   tarshare_seconds(run_ttl, "run_ttl", allow_inf = TRUE)
+  tarshare_seconds(grace, "grace", allow_inf = FALSE)
   tarshare_flag(dry_run, "dry_run")
 
   tarshare_store_call(st, "collect", list(
     max_bytes = if (is.finite(max_bytes)) as.numeric(max_bytes) else NULL,
     max_age_ms = if (is.finite(max_age)) as.numeric(max_age * 1000) else NULL,
     run_ttl_ms = if (is.finite(run_ttl)) as.numeric(run_ttl * 1000) else NULL,
+    grace_ms = as.numeric(grace * 1000),
     dry_run = dry_run
   ))
 }
@@ -149,7 +173,9 @@ tarshare_collect <- function(store = NULL,
 #'   and `dry_run`.
 #' @export
 tarshare_mirror_prune <- function(store = NULL, max_bytes = NULL, dry_run = FALSE) {
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
   limit <- if (is.null(max_bytes)) st$mirror_max_bytes else max_bytes
   limit <- tarshare_bytes_limit(limit, "max_bytes")
   tarshare_flag(dry_run, "dry_run")

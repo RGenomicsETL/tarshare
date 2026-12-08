@@ -45,6 +45,7 @@ When \code{inputs} is provided, its named values are bound explicitly into the
 evaluation scope so non-standard evaluation expressions (such as
 \code{subset(df, x > 2)} or \code{lm(y ~ x, data = df)}) never fail static global
 analysis. Under \code{profile = "portable"} (the default), explicit \code{inputs} names
-are alpha-normalized by order of first appearance in \code{expr}, so renaming a
+are alpha-normalized by order of first appearance in \code{expr} (outside formulas,
+\code{::}/\code{:::} namespace prefixes, and \code{$}/\code{@} field accesses), so renaming a
 local input variable does not change the key.
 }

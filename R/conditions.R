@@ -40,6 +40,31 @@ tarshare_string <- function(value, name) {
   invisible(value)
 }
 
+tarshare_is_sha256 <- function(value) {
+  is.character(value) && length(value) == 1L && !is.na(value) && grepl("^[0-9a-f]{64}$", value)
+}
+
+tarshare_valid_sha256 <- function(value, name = "artifact_id") {
+  if (!tarshare_is_sha256(value)) {
+    tarshare_storage_error(paste0(name, " must be a 64-character lowercase SHA-256 hex digest: ", value))
+  }
+  invisible(value)
+}
+
+tarshare_is_safe_key <- function(value) {
+  is.character(value) && length(value) == 1L && !is.na(value) && nzchar(value) &&
+    grepl("^[A-Za-z0-9._-]+$", value) && !grepl("..", value, fixed = TRUE)
+}
+
+tarshare_valid_key <- function(value, name = "key") {
+  tarshare_string(value, name)
+  if (grepl("[\x01-\x1f\x7f]", value) || grepl("/", value, fixed = TRUE) ||
+      grepl("\\", value, fixed = TRUE) || grepl("..", value, fixed = TRUE)) {
+    stop(name, " must not contain '/', '\\', '..', or control characters.", call. = FALSE)
+  }
+  invisible(value)
+}
+
 tarshare_flag <- function(value, name) {
   if (!is.logical(value) || length(value) != 1L || is.na(value)) {
     stop(name, " must be TRUE or FALSE.", call. = FALSE)
@@ -98,20 +123,35 @@ tarshare_now_ms <- function() {
   floor(as.numeric(Sys.time()) * 1000)
 }
 
+# Cryptographically strong hex token from OS CSPRNG — never touches R's .Random.seed.
 tarshare_rand_hex <- function(nbytes = 16L) {
-  bytes <- as.raw(sample.int(256L, nbytes, replace = TRUE) - 1L)
-  paste(format(bytes), collapse = "")
+  if (file.exists("/dev/urandom")) {
+    con <- file("/dev/urandom", "rb", raw = TRUE)
+    on.exit(close(con), add = TRUE)
+    bytes <- readBin(con, what = "raw", n = nbytes)
+    if (length(bytes) == nbytes) {
+      return(paste(format(bytes), collapse = ""))
+    }
+  }
+  # Portable fallback via DuckDB UUID (uses OS entropy, never R's PRNG)
+  con <- tarshare_local_con()
+  u <- gsub("-", "", DBI::dbGetQuery(con, "SELECT uuid()::VARCHAR AS u")$u[[1L]], fixed = TRUE)
+  while (nchar(u) < nbytes * 2L) {
+    u <- paste0(u, gsub("-", "", DBI::dbGetQuery(con, "SELECT uuid()::VARCHAR AS u")$u[[1L]], fixed = TRUE))
+  }
+  substr(u, 1L, nbytes * 2L)
+}
+
+tarshare_timeout_ms <- function(timeout_sec) {
+  ms <- floor(as.numeric(timeout_sec) * 1000)
+  as.integer(min(ms, 2147483000))
 }
 
 tarshare_sql_quote <- function(x) {
-  paste0("'", gsub("'", "''", as.character(x), fixed = TRUE), "'")
-}
-
-tarshare_sql_blob <- function(raw_vec) {
-  if (is.null(raw_vec)) return("NULL")
-  if (length(raw_vec) == 0L) return("''::BLOB")
-  hex <- paste0("\\x", format(raw_vec), collapse = "")
-  paste0("'", hex, "'::BLOB")
+  if (!is.character(x) || length(x) != 1L || is.na(x)) {
+    tarshare_storage_error("SQL string argument must be a single non-NA string.")
+  }
+  paste0("'", gsub("'", "''", x, fixed = TRUE), "'")
 }
 
 tarshare_base64_encode <- function(raw_vec) {

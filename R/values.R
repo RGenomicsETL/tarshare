@@ -8,17 +8,22 @@ tarshare_is_raw_live <- function(x) {
   typeof(x) %in% c("externalptr", "weakref") || inherits(x, "connection")
 }
 
+tarshare_env_addr <- function(env) {
+  format(env)
+}
+
 # Sanitize an R value before serialization or fingerprinting:
 # - Strips data.table's `.internal.selfref` externalptr (re-allocated on restore)
-# - Allows formula/terms/lm/glm/ggplot environments cleanly
+# - Normalizes formula/terms/lm/glm/ggplot enclosing environments for fingerprinting
+# - Hashes sorted bindings of local environments (e.g. R6 / new.env()) with cycle detection
 # - Rejects raw live connections, weakrefs, and non-data.table externalptrs
 tarshare_sanitize_value <- function(x, for_fingerprint = FALSE, seen = new.env(parent = emptyenv())) {
   if (is.null(x)) return(NULL)
   if (inherits(x, "connection") || typeof(x) == "weakref") {
-    tarshare_identity_error(paste0("Unsupported live R object of type '", typeof(x), "'."))
+    tarshare_abort("tarshare_identity_error", paste0("Unsupported live R object of type '", typeof(x), "'."))
   }
   if (typeof(x) == "externalptr") {
-    tarshare_identity_error("Unsupported externalptr outside data.table .internal.selfref.")
+    tarshare_abort("tarshare_identity_error", "Unsupported externalptr outside data.table .internal.selfref.")
   }
 
   # Strip data.table internal externalptr safely
@@ -51,20 +56,36 @@ tarshare_sanitize_value <- function(x, for_fingerprint = FALSE, seen = new.env(p
       if (isNamespace(x)) {
         return(list(.tarshare_ns = getNamespaceName(x)))
       }
-      return(list(.tarshare_env = "local"))
+      addr <- tarshare_env_addr(x)
+      if (exists(addr, envir = seen, inherits = FALSE)) {
+        return(list(.tarshare_env_cycle = get(addr, envir = seen, inherits = FALSE)))
+      }
+      cid <- length(ls(seen, all.names = TRUE)) + 1L
+      assign(addr, cid, envir = seen)
+      on.exit(rm(list = addr, envir = seen), add = TRUE)
+      nms <- sort(ls(x, all.names = TRUE))
+      bindings <- stats::setNames(vector("list", length(nms)), nms)
+      for (nm in nms) {
+        bindings[[nm]] <- tarshare_sanitize_value(
+          get(nm, envir = x, inherits = FALSE),
+          for_fingerprint = TRUE, seen = seen
+        )
+      }
+      return(list(.tarshare_env_bindings = bindings, .tarshare_env_class = class(x)))
     }
     return(x)
   }
 
-  # Recurse through lists and attributes without copying atomic vectors
+  # Recurse through attributes
   attrs <- attributes(x)
   if (!is.null(attrs)) {
     changed <- FALSE
+    is_model_env_attr <- for_fingerprint && (inherits(x, "formula") || inherits(x, "terms"))
     for (nm in names(attrs)) {
       if (identical(nm, ".internal.selfref")) {
         attrs[[nm]] <- NULL
         changed <- TRUE
-      } else if (for_fingerprint && identical(nm, ".Environment")) {
+      } else if (is_model_env_attr && identical(nm, ".Environment")) {
         attrs[[nm]] <- emptyenv()
         changed <- TRUE
       } else if (tarshare_is_raw_live(attrs[[nm]]) ||
@@ -97,20 +118,33 @@ tarshare_sanitize_value <- function(x, for_fingerprint = FALSE, seen = new.env(p
   x
 }
 
-# Restore data.table over-allocation pointer after deserialization.
+# Restore data.table over-allocation pointer recursively across lists, data.frames, and attributes.
 tarshare_restore_value <- function(x) {
   if (is.null(x)) return(NULL)
+  attrs <- attributes(x)
+  if (!is.null(attrs)) {
+    changed <- FALSE
+    for (nm in names(attrs)) {
+      if (identical(nm, ".tarshare_dt")) {
+        attrs[[nm]] <- NULL
+        changed <- TRUE
+      } else if (inherits(attrs[[nm]], "data.table") || is.list(attrs[[nm]])) {
+        attrs[[nm]] <- tarshare_restore_value(attrs[[nm]])
+        changed <- TRUE
+      }
+    }
+    if (changed) attributes(x) <- attrs
+  }
   if (inherits(x, "data.table")) {
-    attr(x, ".tarshare_dt") <- NULL
     if (requireNamespace("data.table", quietly = TRUE)) {
       x <- data.table::setalloccol(x)
     }
     return(x)
   }
-  if (is.list(x) && !is.data.frame(x)) {
+  if (is.list(x) && !is.pairlist(x)) {
     for (i in seq_along(x)) {
       el <- x[[i]]
-      if (inherits(el, "data.table") || is.list(el)) {
+      if (inherits(el, "data.table") || is.list(el) || !is.null(attributes(el))) {
         x[[i]] <- tarshare_restore_value(el)
       }
     }
@@ -124,18 +158,34 @@ tarshare_vfs_sha256_file <- function(path) {
   res$h$sha256[[1L]]
 }
 
-# Pack an R value for storage.
-# - If serialized size <= inline_max_bytes: returns inline raw bytes (0 temp files!).
-# - Otherwise: writes once directly to a staged .rds file and computes SHA-256 via VFS.
-tarshare_pack_rds <- function(value, inline_max_bytes = TARSHARE_INLINE_MAX, compress = FALSE) {
+# Stream-pack an R value for storage (supports > 2 GiB objects without raw-vector RAM duplication!).
+# - Streams via serialize(clean, con_f, version = 3L) directly to a temp file.
+# - If file size <= inline_max_bytes: reads inline raw bytes and deletes temp file.
+# - Otherwise: computes SHA-256 via DuckDB VFS streaming and returns the staged file path.
+tarshare_pack_rds <- function(value, inline_max_bytes = TARSHARE_INLINE_MAX) {
   clean <- tarshare_sanitize_value(value, for_fingerprint = FALSE)
-  raw_bytes <- tryCatch(
-    serialize(clean, NULL, version = 3L),
+  tmp <- tempfile("tarshare-rds-", fileext = ".rds")
+  con_f <- file(tmp, "wb")
+  ok <- FALSE
+  on.exit({
+    try(close(con_f), silent = TRUE)
+    if (!ok) unlink(tmp)
+  }, add = TRUE)
+  tryCatch(
+    serialize(clean, con_f, version = 3L),
     error = function(e) tarshare_storage_error(paste("Failed to serialize R value:", conditionMessage(e)), parent = e)
   )
-  nbytes <- as.numeric(length(raw_bytes))
-  sha <- digest::digest(raw_bytes, algo = "sha256", serialize = FALSE)
+  close(con_f)
+  nbytes <- as.numeric(file.info(tmp)$size)
   if (nbytes <= inline_max_bytes) {
+    in_f <- file(tmp, "rb")
+    on.exit(try(close(in_f), silent = TRUE), add = TRUE)
+    raw_bytes <- readBin(in_f, what = "raw", n = as.integer(nbytes))
+    close(in_f)
+    unlink(tmp)
+    ok <- TRUE
+    on.exit(NULL)
+    sha <- digest::digest(raw_bytes, algo = "sha256", serialize = FALSE)
     return(list(
       format = "rds",
       artifact_id = sha,
@@ -144,11 +194,8 @@ tarshare_pack_rds <- function(value, inline_max_bytes = TARSHARE_INLINE_MAX, com
       file_path = NULL
     ))
   }
-  tmp <- tempfile("tarshare-rds-", fileext = ".rds")
-  con_f <- file(tmp, "wb")
-  on.exit(try(close(con_f), silent = TRUE), add = TRUE)
-  writeBin(raw_bytes, con_f)
-  close(con_f)
+  sha <- tarshare_vfs_sha256_file(tmp)
+  ok <- TRUE
   on.exit(NULL)
   list(
     format = "rds",
@@ -160,16 +207,21 @@ tarshare_pack_rds <- function(value, inline_max_bytes = TARSHARE_INLINE_MAX, com
 }
 
 tarshare_unpack_rds_raw <- function(raw_bytes) {
-  val <- unserialize(raw_bytes)
-  tarshare_restore_value(val)
+  tarshare_restore_value(unserialize(raw_bytes))
 }
 
+# Stream-unpack an RDS file directly from C connection (zero 2 GiB readBin limit!).
 tarshare_unpack_rds_file <- function(path) {
-  sz <- file.info(path)$size
   con_f <- file(path, "rb")
   on.exit(close(con_f), add = TRUE)
-  raw_bytes <- readBin(con_f, what = "raw", n = sz)
-  tarshare_restore_value(unserialize(raw_bytes))
+  tarshare_restore_value(unserialize(con_f))
+}
+
+tarshare_check_not_symlink <- function(path) {
+  link_target <- tryCatch(Sys.readlink(path), error = function(e) "")
+  if (!is.na(link_target) && nzchar(link_target)) {
+    tarshare_storage_error(paste("Symlinks are not allowed in file bundles or inputs:", path))
+  }
 }
 
 # Validate and collect relative file paths for format = "file" results.
@@ -183,6 +235,7 @@ tarshare_collect_result_files <- function(paths) {
     if (!file.exists(p)) {
       tarshare_storage_error(paste("Result file does not exist:", p))
     }
+    tarshare_check_not_symlink(p)
     if (dir.exists(p)) {
       root_norm <- normalizePath(p, winslash = "/", mustWork = TRUE)
       base_name <- basename(root_norm)
@@ -192,6 +245,7 @@ tarshare_collect_result_files <- function(paths) {
       }
       for (s in subs) {
         full <- file.path(root_norm, s)
+        tarshare_check_not_symlink(full)
         if (!dir.exists(full)) {
           idx <- idx + 1L
           out[[idx]] <- list(src = full, rel = paste0(base_name, "/", s))
@@ -207,7 +261,6 @@ tarshare_collect_result_files <- function(paths) {
   }
   rels <- vapply(out, `[[`, character(1L), "rel")
   if (anyDuplicated(rels)) {
-    # Disambiguate colliding basenames from different directories deterministically
     for (i in seq_along(out)) {
       if (sum(rels == rels[[i]]) > 1L) {
         out[[i]]$rel <- sprintf("item_%04d/%s", i, out[[i]]$rel)
@@ -218,7 +271,6 @@ tarshare_collect_result_files <- function(paths) {
 }
 
 # Stream-pack files into a 64-bit-safe TSAR0002 bundle (constant O(1) memory!).
-# Format: [8B magic "TSAR0002"][4B manifest_len uint32 LE][manifest JSON][raw file bytes...]
 tarshare_pack_files <- function(paths) {
   entries <- tarshare_collect_result_files(paths)
   manifest_files <- vector("list", length(entries))
@@ -250,14 +302,20 @@ tarshare_pack_files <- function(paths) {
   writeBin(manifest_raw, out_con)
 
   for (i in seq_along(entries)) {
+    expected_sz <- manifest_files[[i]]$size
+    copied <- 0
     in_con <- file(entries[[i]]$src, "rb")
     tryCatch({
       repeat {
         buf <- readBin(in_con, what = "raw", n = TARSHARE_CHUNK_BYTES)
         if (length(buf) == 0L) break
         writeBin(buf, out_con)
+        copied <- copied + length(buf)
       }
     }, finally = close(in_con))
+    if (copied != expected_sz) {
+      tarshare_storage_error(paste("Input file changed size while packing bundle:", entries[[i]]$src))
+    }
   }
   close(out_con)
   ok <- TRUE
@@ -274,13 +332,17 @@ tarshare_pack_files <- function(paths) {
   )
 }
 
-# Validate relative path inside bundle against path traversal.
+# Validate relative path inside bundle against traversal, reserved markers, and control chars.
 tarshare_safe_relpath <- function(rel) {
-  if (!is.character(rel) || length(rel) != 1L || !nzchar(rel)) {
+  if (!is.character(rel) || length(rel) != 1L || is.na(rel) || !nzchar(rel)) {
     tarshare_storage_error("Invalid empty path inside file bundle.")
   }
-  if (grepl("^(/|[A-Za-z]:)", rel) || grepl("(^|/)\\.\\.(/|$)", rel) || grepl("\\\\", rel)) {
+  if (grepl("[\x01-\x1f\x7f]", rel) || grepl("^(/|[A-Za-z]:)", rel) ||
+      grepl("(^|/)(\\.|\\.\\.)(/|$)", rel) || grepl("\\\\", rel)) {
     tarshare_storage_error(paste("Unsafe path inside file bundle:", rel))
+  }
+  if (basename(rel) %in% c(".tarshare-ready", ".tarshare-atime")) {
+    tarshare_storage_error(paste("Reserved marker name inside file bundle:", rel))
   }
   rel
 }
@@ -291,16 +353,30 @@ tarshare_mirror_touch <- function(entry_dir) {
   try(writeLines(format(tarshare_now_ms(), scientific = FALSE), atime_file), silent = TRUE)
 }
 
+tarshare_read_ready_manifest <- function(ready_file) {
+  txt <- paste(readLines(ready_file, warn = FALSE), collapse = "\n")
+  as.character(jsonlite::fromJSON(txt))
+}
+
 # Materialize a TSAR0002 bundle atomically into `<mirror>/<aa>/<artifact_id>/`
-# and return the materialized paths (with .tarshare-ready marker & .tarshare-atime).
+# and return materialized paths.
+tarshare_read_ready_file <- function(ready_file) {
+  txt <- paste(readLines(ready_file, warn = FALSE), collapse = "\n")
+  tryCatch(
+    as.character(jsonlite::fromJSON(txt, simplifyVector = TRUE)),
+    error = function(e) readLines(ready_file, warn = FALSE)
+  )
+}
+
 tarshare_unpack_files <- function(bundle_path, artifact_id, mirror) {
+  tarshare_valid_sha256(artifact_id, "artifact_id")
   tarshare_mkdir(mirror)
   prefix <- substr(artifact_id, 1L, 2L)
   dest_dir <- file.path(mirror, prefix, artifact_id)
   ready_file <- file.path(dest_dir, ".tarshare-ready")
 
   if (file.exists(ready_file)) {
-    rels <- readLines(ready_file, warn = FALSE)
+    rels <- tarshare_read_ready_manifest(ready_file)
     tarshare_mirror_touch(dest_dir)
     return(normalizePath(file.path(dest_dir, rels), winslash = "/", mustWork = FALSE))
   }
@@ -334,6 +410,9 @@ tarshare_unpack_files <- function(bundle_path, artifact_id, mirror) {
   for (i in seq_along(files)) {
     f <- files[[i]]
     rel <- tarshare_safe_relpath(f$rel)
+    if (rel %in% rels[seq_len(i - 1L)]) {
+      tarshare_storage_error(paste("Duplicate member path inside file bundle:", rel))
+    }
     rels[[i]] <- rel
     target <- file.path(stage_dir, rel)
     tarshare_mkdir(dirname(target))
@@ -358,10 +437,9 @@ tarshare_unpack_files <- function(bundle_path, artifact_id, mirror) {
       try(Sys.chmod(target, mode = sprintf("%o", as.integer(f$mode))), silent = TRUE)
     }
   }
-  writeLines(rels, file.path(stage_dir, ".tarshare-ready"))
+  writeLines(as.character(jsonlite::toJSON(rels, auto_unbox = FALSE)), file.path(stage_dir, ".tarshare-ready"))
   tarshare_mirror_touch(stage_dir)
 
-  # Atomic publish into mirror (race-safe if another process unpacked concurrently)
   if (!file.exists(ready_file)) {
     if (!file.rename(stage_dir, dest_dir)) {
       if (!file.exists(ready_file)) {

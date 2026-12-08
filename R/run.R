@@ -187,6 +187,7 @@ tarshare_execute_leased <- function(store, key, epoch, format, owner, run_seed, 
   ctx$epoch <- epoch
   ctx$seq <- 0L
   ctx$format <- format
+  ctx$in_step <- FALSE
 
   tarshare_push_run(ctx)
   on.exit(tarshare_pop_run(), add = TRUE)
@@ -320,6 +321,10 @@ tarshare_step <- function(name, expr, format = c("rds", "file"), env = parent.fr
 }
 
 tarshare_step_eval <- function(ctx, name, format, fn) {
+  if (isTRUE(ctx$in_step)) {
+    tarshare_abort("tarshare_storage_error",
+                   paste0("Nested tarshare_step() is not permitted inside an active step ('", name, "')."))
+  }
   ctx$seq <- ctx$seq + 1L
   seq_i <- ctx$seq
 
@@ -337,6 +342,8 @@ tarshare_step_eval <- function(ctx, name, format, fn) {
     ))
   }
 
+  ctx$in_step <- TRUE
+  on.exit({ ctx$in_step <- FALSE }, add = TRUE)
   val <- fn()
   packed <- if (identical(format, "file")) {
     tarshare_pack_files(val)
@@ -356,9 +363,6 @@ tarshare_step_eval <- function(ctx, name, format, fn) {
   ))
   tarshare_event("step_commit", ctx$key, step = name, seq = seq_i)
 
-  if (identical(format, "file")) {
-    return(tarshare_unpack_files(packed$file_path, packed$artifact_id, ctx$store$mirror))
-  }
   if (!identical(committed$artifact_id, packed$artifact_id) &&
       (!is.null(committed$value_inline) || !is.null(committed$artifact_id))) {
     return(tarshare_store_fetch_result(
@@ -366,6 +370,13 @@ tarshare_step_eval <- function(ctx, name, format, fn) {
       artifact_id = committed$artifact_id,
       result_inline = committed$value_inline
     ))
+  }
+  if (identical(format, "file")) {
+    paths <- tarshare_unpack_files(packed$file_path, packed$artifact_id, ctx$store$mirror)
+    if (is.finite(ctx$store$mirror_max_bytes)) {
+      try(tarshare_mirror_prune(ctx$store, max_bytes = ctx$store$mirror_max_bytes), silent = TRUE)
+    }
+    return(paths)
   }
   tarshare_restore_value(val)
 }
@@ -445,15 +456,17 @@ tarshare_sleep <- function(seconds, name = "sleep") {
     if (seconds > 0) Sys.sleep(seconds)
     return(invisible(NULL))
   }
-  target_ms <- tarshare_step_eval(
-    ctx, name = paste0("__sleep:", name), format = "rds",
-    fn = function() tarshare_now_ms() + seconds * 1000
-  )
-  if (tarshare_now_ms() < as.numeric(target_ms)) {
-    tarshare_store_call(ctx$store, "suspend", list(
-      key = ctx$key, epoch = ctx$epoch, wake_at_ms = as.numeric(target_ms)
-    ))
-    tarshare_signal_control("tarshare_suspend", wake_at_ms = as.numeric(target_ms))
+  if (isTRUE(ctx$in_step)) {
+    tarshare_abort("tarshare_storage_error", "tarshare_sleep() cannot be called inside tarshare_step().")
+  }
+  ctx$seq <- ctx$seq + 1L
+  seq_i <- ctx$seq
+  res <- tarshare_store_call(ctx$store, "step_sleep", list(
+    key = ctx$key, seq = seq_i, name = paste0("__sleep:", name),
+    epoch = ctx$epoch, sleep_ms = round(seconds * 1000)
+  ))
+  if (identical(res$status, "suspended")) {
+    tarshare_signal_control("tarshare_suspend", wake_at_ms = as.numeric(res$wake_at_ms))
   }
   invisible(NULL)
 }
@@ -480,37 +493,21 @@ tarshare_wait_signal <- function(name, step_name = NULL) {
   if (is.null(ctx)) {
     tarshare_abort("tarshare_storage_error", "tarshare_wait_signal() must be called inside a tarshare run.")
   }
+  if (isTRUE(ctx$in_step)) {
+    tarshare_abort("tarshare_storage_error", "tarshare_wait_signal() cannot be called inside tarshare_step().")
+  }
   sname <- paste0("__signal:", step_name %||% name)
   ctx$seq <- ctx$seq + 1L
   seq_i <- ctx$seq
 
-  ev <- tarshare_store_call(ctx$store, "step_begin", list(
-    key = ctx$key, seq = seq_i, name = sname, epoch = ctx$epoch, format = "rds"
+  res <- tarshare_store_call(ctx$store, "step_wait_signal", list(
+    key = ctx$key, seq = seq_i, step_name = sname, signal_name = name, epoch = ctx$epoch
   ))
-  if (identical(ev$state, "completed")) {
-    tarshare_event("step_replay", ctx$key, step = sname, seq = seq_i)
-    return(tarshare_store_fetch_result(
-      ctx$store, format = "rds", artifact_id = ev$artifact_id, result_inline = ev$value_inline
-    ))
-  }
-
-  sig <- tarshare_store_call(ctx$store, "consume_signal", list(
-    key = ctx$key, name = name, epoch = ctx$epoch
-  ))
-  if (!isTRUE(sig$found)) {
-    tarshare_store_call(ctx$store, "suspend", list(
-      key = ctx$key, epoch = ctx$epoch, wait_signal = name
-    ))
+  if (identical(res$status, "suspended")) {
     tarshare_signal_control("tarshare_suspend", wait_signal = name)
   }
-
-  tarshare_store_call(ctx$store, "step_commit", list(
-    key = ctx$key, seq = seq_i, name = sname, epoch = ctx$epoch,
-    format = "rds", artifact_id = sig$artifact_id %||% "",
-    value_inline = sig$payload_inline %||% ""
-  ))
   tarshare_store_fetch_result(
-    ctx$store, format = "rds", artifact_id = sig$artifact_id, result_inline = sig$payload_inline
+    ctx$store, format = "rds", artifact_id = res$artifact_id, result_inline = res$value_inline
   )
 }
 
@@ -569,11 +566,16 @@ tarshare_dispatch <- function(handler,
                               store = NULL,
                               format = c("rds", "file"),
                               owner = NULL,
+                              context = NULL,
                               key = NULL,
                               parent = NULL) {
   tarshare_string(handler, "handler")
   if (!is.list(args)) stop("args must be a list.", call. = FALSE)
+  if (!is.null(context) && !inherits(context, "tarshare_context")) {
+    stop("context must be NULL or a tarshare_context() object.", call. = FALSE)
+  }
   format <- match.arg(format)
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
   eff_owner <- owner %||% st$owner
 
@@ -591,11 +593,14 @@ tarshare_dispatch <- function(handler,
   payload_b64 <- tarshare_base64_encode(payload_raw)
 
   if (is.null(key)) {
+    pkg_set <- new.env(parent = emptyenv())
+    seen_fns <- new.env(parent = emptyenv())
     key <- digest::digest(list(
       schema = "tarshare.dispatch.v2",
       handler = handler,
       format = format,
-      args = tarshare_sanitize_value(args, for_fingerprint = TRUE)
+      context = context,
+      args = tarshare_fingerprint_value(args, pkg_set, seen_fns)
     ), algo = "sha256")
   } else {
     tarshare_string(key, "key")
@@ -605,6 +610,11 @@ tarshare_dispatch <- function(handler,
     key = key, format = format, handler = handler,
     payload_inline = payload_b64, parent_key = parent_key
   ))
+
+  if (own_store) {
+    tarshare_disconnect(st)
+    st <- NULL
+  }
 
   structure(
     list(key = key, store = st, format = format, owner = eff_owner, process = NULL),
@@ -632,6 +642,7 @@ tarshare_start <- function(expr,
   expr_sub <- substitute(expr)
   format <- match.arg(format)
   profile <- match.arg(profile)
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
   eff_owner <- owner %||% st$owner
 
@@ -659,18 +670,33 @@ tarshare_start <- function(expr,
     payload_inline = NULL, parent_key = parent_key
   ))
 
-  # Capture target & mirror cleanly for background process
+  # Capture referenced free variables from `env` so expressions referencing local vars work in callr child
+  free_globals <- list()
+  input_names <- if (!is.null(inputs)) names(inputs) else character()
+  for (v in tarshare_find_free_globals(expr_sub, exclude = input_names)) {
+    found <- tarshare_lookup_binding(v, env)
+    if (!is.null(found) && is.null(found$namespace)) {
+      free_globals[[v]] <- found$value
+    }
+  }
+
+  # Capture full connection config (including tls, obj_options, insecure, timeout) for background process
   bg_args <- list(
     run_call = bquote(tarshare::tarshare_run(
       .(expr_sub),
       store = st_bg, inputs = a$inputs, format = a$format,
       owner = a$owner, seed = a$seed, context = a$context, profile = a$profile,
-      key = a$key, parent = a$parent_key, env = globalenv()
+      key = a$key, parent = a$parent_key, env = eval_env_bg
     )),
     target = st$target,
     mirror = st$mirror,
     owner = eff_owner,
+    tls = st$tls,
+    obj_options = st$obj_options,
+    insecure = isTRUE(st$insecure),
+    timeout = st$timeout,
     inputs = inputs,
+    free_globals = free_globals,
     format = format,
     seed = seed,
     context = context,
@@ -685,14 +711,25 @@ tarshare_start <- function(expr,
     func = function(a) {
       st_bg <- tarshare::tarshare_connect(
         target = a$target, mirror = a$mirror, owner = a$owner,
-        lease_ttl = a$lease_ttl, inline_max_bytes = a$inline_max_bytes
+        tls = a$tls, obj_options = a$obj_options, insecure = a$insecure,
+        timeout = a$timeout, lease_ttl = a$lease_ttl,
+        inline_max_bytes = a$inline_max_bytes
       )
       on.exit(tarshare::tarshare_disconnect(st_bg), add = TRUE)
+      eval_env_bg <- new.env(parent = globalenv())
+      for (nm in names(a$free_globals)) {
+        assign(nm, a$free_globals[[nm]], envir = eval_env_bg)
+      }
       eval(a$run_call, envir = environment())
     },
     args = list(a = bg_args),
     supervise = TRUE
   )
+
+  if (own_store) {
+    tarshare_disconnect(st)
+    st <- NULL
+  }
 
   structure(
     list(key = key, store = st, format = format, owner = eff_owner, process = proc),
@@ -726,20 +763,24 @@ tarshare_await <- function(handle, store = NULL, owner = NULL,
                            timeout = Inf, poll = 0.05) {
   tarshare_seconds(timeout, "timeout", allow_inf = TRUE)
   tarshare_seconds(poll, "poll", positive = TRUE)
+  own_store <- FALSE
   if (inherits(handle, "tarshare_handle")) {
-    st <- store %||% handle$store
+    if (!is.null(store) && !inherits(store, "tarshare_store")) own_store <- TRUE
+    st <- tarshare_resolve_store(store %||% handle$store)
     key <- handle$key
     eff_owner <- owner %||% handle$owner %||% st$owner
     fmt <- handle$format
     proc <- handle$process
   } else {
     tarshare_string(handle, "handle")
+    own_store <- !inherits(store, "tarshare_store") && !is.null(store)
     st <- tarshare_resolve_store(store)
     key <- handle
     eff_owner <- owner %||% st$owner
     fmt <- "rds"
     proc <- NULL
   }
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
 
   deadline <- if (is.finite(timeout)) Sys.time() + timeout else NULL
   repeat {
@@ -830,6 +871,22 @@ tarshare_race <- function(handles, timeout = Inf, poll = 0.05) {
                        paste0("Raced run failed (", h$key, "): ", res$error_msg %||% "unknown error"),
                        key = h$key)
       }
+      if (!is.null(h$process) && !h$process$is_alive()) {
+        err <- tryCatch({ h$process$get_result(); NULL }, error = function(e) e)
+        if (!is.null(err)) {
+          res2 <- tarshare_store_call(h$store, "await", list(key = h$key, owner = h$owner %||% h$store$owner))
+          if (identical(res2$state, "published")) {
+            val <- tarshare_store_fetch_result(
+              h$store, format = res2$format %||% h$format,
+              artifact_id = res2$artifact_id,
+              result_inline = res2$result_inline,
+              size_bytes = res2$size_bytes
+            )
+            return(list(index = i, key = h$key, value = val))
+          }
+          stop(err)
+        }
+      }
     }
     if (!is.null(deadline) && Sys.time() >= deadline) {
       tarshare_abort("tarshare_timeout", "Timed out in tarshare_race().")
@@ -855,7 +912,9 @@ tarshare_status <- function(target, store = NULL) {
     target <- target$key
   }
   tarshare_string(target, "target")
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
   res <- tarshare_store_call(st, "await", list(key = target, owner = NULL, hold = FALSE))
   res$result_inline <- NULL
   res
@@ -872,7 +931,9 @@ tarshare_cancel <- function(target, store = NULL, cascade = TRUE) {
     target <- target$key
   }
   tarshare_string(target, "target")
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
   res <- tarshare_store_call(st, "cancel", list(key = target, cascade = cascade))
   if (!is.null(proc) && proc$is_alive()) {
     try(proc$kill(), silent = TRUE)
@@ -883,7 +944,9 @@ tarshare_cancel <- function(target, store = NULL, cascade = TRUE) {
 #' @rdname tarshare_status
 #' @export
 tarshare_runs <- function(store = NULL, state = NULL) {
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
   if (!is.null(state)) tarshare_string(state, "state")
   rows <- tarshare_store_call(st, "list_runs", list(state = state))
   cols <- c("key", "state", "epoch", "format", "artifact_id", "parent_key",
@@ -909,7 +972,9 @@ tarshare_events <- function(target, store = NULL) {
     target <- target$key
   }
   tarshare_string(target, "target")
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
   rows <- tarshare_store_call(st, "list_events", list(key = target))
   cols <- c("key", "seq", "name", "state", "format", "artifact_id",
             "attempts", "error_msg", "updated_ms")
@@ -975,7 +1040,9 @@ tarshare_worker <- function(store, handlers, max_runs = Inf, poll = 0.05,
   tarshare_seconds(poll, "poll", positive = TRUE)
   tarshare_seconds(idle_timeout, "idle_timeout", allow_inf = TRUE)
 
+  own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
+  if (own_store) on.exit(tarshare_disconnect(st), add = TRUE)
   eff_owner <- owner %||% st$owner
   hnames <- as.list(names(handlers))
   done <- 0L
@@ -995,25 +1062,39 @@ tarshare_worker <- function(store, handlers, max_runs = Inf, poll = 0.05,
     }
     idle_since <- NULL
     handler_fn <- handlers[[job$handler]]
-    call_args <- if (!is.null(job$payload_inline) && nzchar(job$payload_inline)) {
-      tarshare_unpack_rds_raw(tarshare_base64_decode(job$payload_inline))
-    } else {
-      list()
-    }
     run_seed <- tarshare_seed_from_key(job$key)
     err_seen <- NULL
-    exec <- tryCatch(
+    transient_err <- FALSE
+    exec <- tryCatch({
+      call_args <- if (!is.null(job$payload_inline) && nzchar(job$payload_inline)) {
+        tarshare_unpack_rds_raw(tarshare_base64_decode(job$payload_inline))
+      } else {
+        list()
+      }
       tarshare_execute_leased(
         store = st, key = job$key, epoch = as.numeric(job$epoch),
         format = job$format %||% "rds", owner = eff_owner, run_seed = run_seed,
         fn = function() do.call(handler_fn, call_args),
         abandon_on_error = FALSE
-      ),
-      error = function(e) {
-        err_seen <<- e
-        list(status = "failed")
-      }
-    )
+      )
+    }, tarshare_storage_error = function(e) {
+      transient_err <<- TRUE
+      list(status = "retry")
+    }, error = function(e) {
+      err_seen <<- e
+      list(status = "failed")
+    })
+    if (transient_err) {
+      try(tarshare_store_call(st, "abandon", list(
+        key = job$key, epoch = as.numeric(job$epoch)
+      )), silent = TRUE)
+      Sys.sleep(min(poll, 0.05))
+      next
+    }
+    if (identical(exec$status, "retry")) {
+      Sys.sleep(min(poll, 0.02))
+      next
+    }
     if (identical(exec$status, "failed") && !is.null(err_seen)) {
       try(tarshare_store_call(st, "fail", list(
         key = job$key, epoch = as.numeric(job$epoch),

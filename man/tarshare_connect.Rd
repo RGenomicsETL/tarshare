@@ -13,7 +13,8 @@ tarshare_connect(
   timeout = 30,
   lease_ttl = 60,
   inline_max_bytes = TARSHARE_INLINE_MAX,
-  mirror_max_bytes = Inf
+  mirror_max_bytes = Inf,
+  insecure = FALSE
 )
 }
 \arguments{
@@ -47,6 +48,9 @@ backends (default \code{60}).}
 
 \item{mirror_max_bytes}{Maximum total bytes retained in the local client
 mirror before automatic LRU pruning (default \code{Inf}).}
+
+\item{insecure}{Allow plain \verb{tcp://} connections to non-loopback hosts
+(default \code{FALSE}).}
 }
 \value{
 A \code{tarshare_store} object.
