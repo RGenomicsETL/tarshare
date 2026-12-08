@@ -2,8 +2,6 @@ library(tinytest)
 library(tarshare)
 source("helper-tarshare.R")
 
-local({
-
 minio_bin <- Sys.which("minio")
 if (!nzchar(minio_bin) && file.exists("/root/go/bin/minio")) {
   minio_bin <- "/root/go/bin/minio"
@@ -12,6 +10,7 @@ if (!nzchar(minio_bin) || !file.exists(minio_bin)) {
   exit_file("minio binary not installed; skipping live S3 integration tests.")
 }
 
+local({
 tmp <- ts_tempdir("ts-minio-")
 on.exit(unlink(tmp, recursive = TRUE), add = TRUE)
 
@@ -36,7 +35,7 @@ for (i in 1:40) {
   if (rc == 0L) { ready <- TRUE; break }
   Sys.sleep(0.25)
 }
-if (!ready) exit_file("minio server did not start in time.")
+if (!ready) return(invisible(NULL))
 
 s3_opts <- list(
   endpoint = sprintf("http://127.0.0.1:%d", port),
