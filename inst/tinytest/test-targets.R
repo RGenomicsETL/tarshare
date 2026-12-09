@@ -18,7 +18,7 @@ dir.create(proj)
 old_wd <- setwd(proj)
 on.exit(setwd(old_wd), add = TRUE)
 
-src_f <- file.path(proj, "input.txt")
+src_f <- normalizePath(file.path(proj, "input.txt"), winslash = "/", mustWork = FALSE)
 writeLines(c("one", "two"), src_f)
 
 writeLines(c(
@@ -27,7 +27,7 @@ writeLines(c(
   "list(",
   "  tar_shared(x, 10 + 5),",
   "  tar_shared(y, x * 2),",
-  sprintf("  tar_shared(f_out, { p <- tempfile(fileext = '.txt'); writeLines(toupper(readLines('%s')), p); p }, format = 'file'),", src_f),
+  sprintf("  tar_shared(f_out, { p <- tempfile(fileext = '.txt'); writeLines(toupper(readLines(%s)), p); p }, format = 'file'),", deparse(src_f)),
   "  tar_target(z_cas, y + 1, repository = tarshare_repository())",
   ")"
 ), "_targets.R")
