@@ -1,6 +1,14 @@
----
-output: github_document
----
+# tarshare <a href="https://rgenomicsetl.github.io/tarshare/"><img src="man/figures/logo.png" align="right" height="139" alt="tarshare logo" /></a>
+
+<!-- README.md is generated from README.Rmd by knitr. Edit README.Rmd, then run
+     knitr::knit("README.Rmd", "README.md"). CI fails if the two drift. -->
+
+<!-- badges: start -->
+[![Lifecycle: experimental](https://img.shields.io/badge/lifecycle-experimental-orange.svg)](https://lifecycle.r-lib.org/articles/stages.html#experimental)
+[![R-CMD-check](https://github.com/RGenomicsETL/tarshare/actions/workflows/R-CMD-check.yaml/badge.svg)](https://github.com/RGenomicsETL/tarshare/actions/workflows/R-CMD-check.yaml)
+[![Documentation](https://github.com/RGenomicsETL/tarshare/actions/workflows/pkgdown.yaml/badge.svg)](https://github.com/RGenomicsETL/tarshare/actions/workflows/pkgdown.yaml)
+[![R-universe version](https://RGenomicsETL.r-universe.dev/tarshare/badges/version)](https://RGenomicsETL.r-universe.dev/tarshare)
+<!-- badges: end -->
 
 ```{r, include = FALSE}
 knitr::opts_chunk$set(
@@ -9,11 +17,6 @@ knitr::opts_chunk$set(
   fig.path = "man/figures/README-"
 )
 ```
-
-# tarshare <a href="https://rgenomicsetl.github.io/tarshare/"><img src="man/figures/logo.png" align="right" height="139" alt="tarshare logo" /></a>
-
-<!-- badges: start -->
-<!-- badges: end -->
 
 `tarshare` provides content-addressed durable execution and shared result caching for R and [`targets`](https://docs.ropensci.org/targets/) pipelines.
 

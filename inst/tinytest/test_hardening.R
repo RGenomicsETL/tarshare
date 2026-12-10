@@ -40,22 +40,24 @@ before_seed <- .Random.seed
 invisible(tarshare_owner())
 expect_identical(.Random.seed, before_seed)
 
-# 3. Symlink rejection in tarshare_file() and format = "file"
-sym_path <- tempfile("ts-sym-")
-file.symlink(tf_a, sym_path)
-on.exit(unlink(sym_path), add = TRUE)
-expect_error(tarshare_file(sym_path), "Symlink")
-
+# 3. Symlink rejection in tarshare_file() and format = "file" (POSIX readlink)
 srv <- tarshare_serve(inline_max_bytes = 64L)
 on.exit(tarshare_stop(srv), add = TRUE)
 st_direct <- tarshare_connect(srv, owner = "hardening")
 on.exit(tarshare_disconnect(st_direct), add = TRUE)
 expect_true(!is.null(st_direct$direct_obj_name))
 
-expect_error(
-  tarshare_run(sym_path, store = st_direct, format = "file"),
-  "Symlink"
-)
+if (.Platform$OS.type != "windows") {
+  sym_path <- tempfile("ts-sym-")
+  file.symlink(tf_a, sym_path)
+  on.exit(unlink(sym_path), add = TRUE)
+  expect_error(tarshare_file(sym_path), "Symlink")
+
+  expect_error(
+    tarshare_run(sym_path, store = st_direct, format = "file"),
+    "Symlink"
+  )
+}
 
 # 4. Pure RPC relay: 0-byte file bundle + tarshare_repository() immune to run-GC
 st_relay <- tarshare_connect(srv, owner = "relay-owner")
