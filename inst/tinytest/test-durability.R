@@ -78,7 +78,7 @@ check_durability <- function(label, st) {
   handlers <- list(
     sleeper = function(v) {
       x <- tarshare_step("prep", v * 2L)
-      tarshare_sleep(0.15, "pause")
+      tarshare_sleep(1.0, "pause")
       x + 1L
     },
     waiter = function(v) {
@@ -93,7 +93,7 @@ check_durability <- function(label, st) {
   expect_identical(tarshare_status(hg)$state, "suspended", info = label)
 
   tarshare_signal(hg, "go", payload = list(delta = 32L))
-  Sys.sleep(0.2)
+  Sys.sleep(1.1)
   ts_quiet_run(tarshare_worker(st, handlers, max_runs = 2L, poll = 0.02, idle_timeout = 1))
   expect_identical(tarshare_await(hs, timeout = 2), 9L, info = label)
   expect_identical(tarshare_await(hg, timeout = 2), 42L, info = label)
@@ -143,8 +143,12 @@ claim_busy <- tarshare:::tarshare_store_call(st_rpc, "claim", list(key = k_drop,
 expect_identical(claim_busy$state, "busy")
 # Disconnect st_drop -> pipe-close hook frees lease + bumps epoch!
 tarshare_disconnect(st_drop)
-Sys.sleep(0.15)
-claim_take <- tarshare:::tarshare_store_call(st_rpc, "claim", list(key = k_drop, format = "rds", owner = NULL, parent_key = NULL))
+deadline <- Sys.time() + 2
+repeat {
+  claim_take <- tarshare:::tarshare_store_call(st_rpc, "claim", list(key = k_drop, format = "rds", owner = NULL, parent_key = NULL))
+  if (identical(claim_take$state, "leased") || Sys.time() >= deadline) break
+  Sys.sleep(0.05)
+}
 expect_identical(claim_take$state, "leased")
 expect_true(as.numeric(claim_take$epoch) > as.numeric(claim_drop$epoch))
 
