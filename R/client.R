@@ -1,22 +1,18 @@
 #' Connect to a tarshare v2 store
 #'
-#' Opens a client handle to a tarshare store. Three target forms are supported
-#' uniformly through the same API:
-#' - **Served store (`tcp://`, `tls+tcp://`, `ipc://`, `inproc://`, or a
-#'   [tarshare_serve()] object):** connects over NNG with persistent socket
-#'   leases, mTLS, and direct object-store or streaming RPC artifact transfer.
-#' - **Serverless local directory path:** coordinates concurrently across
-#'   multiple R processes with zero DuckDB file lock and zero server process
-#'   using atomic POSIX `link()`/`rename()` CAS via `ducknng_obj_*`.
-#' - **Serverless S3 object store (`s3://bucket/prefix`):** coordinates directly
-#'   over AWS S3, MinIO, Cloudflare R2, or GCS S3-interop using SigV4
-#'   conditional PUT (`If-None-Match: *` and `If-Match: <etag>`) + epoch fencing.
+#' Every handle connects to a ducknng coordinator with connection-scoped leases.
+#' A directory path starts or joins a persistent coordinator on the local host.
+#' The coordinator survives client disconnection and the launching R session.
+#' Stop it explicitly with `tarshare_stop(path)`.
 #'
-#' @param target Store URL, `s3://bucket/prefix` URI, local directory path, or
-#'   a `tarshare_server` object returned by [tarshare_serve()].
+#' Use a served URL for clients on multiple hosts. Configure local or S3 blob
+#' storage with [tarshare_serve()].
+#'
+#' @param target Served URL, local directory path, or a `tarshare_server` object
+#'   returned by [tarshare_serve()].
 #' @param mirror Local directory where downloaded `format = "file"` results and
 #'   cached artifacts are materialized. Defaults to a per-store cache under
-#'   `tools::R_user_dir("tarshare", "cache")` (or `<target>/mirror` for local
+#'   `tools::R_user_dir("tarshare", "cache")` (or `<target>/.mirror` for local
 #'   directories).
 #' @param owner Default retention owner for this handle (see [tarshare_owner()]).
 #'   `NULL` disables automatic pinning on reads/writes unless an explicit owner
@@ -25,13 +21,12 @@
 #'   `password` for mutual TLS) when connecting to `tls+tcp://`.
 #' @param obj_options Optional named list of `ducknng_obj_register()` options
 #'   (`endpoint`, `region`, `access_key`, `secret_key`, `session_token`,
-#'   `path_style`, `tls_config_id`) for `s3://` stores or for direct client S3
-#'   data-plane transfers against a server using an S3 blob root.
-#' @param timeout Request timeout in seconds (default `30`).
-#' @param lease_ttl Lease duration in seconds for serverless object-store
-#'   backends (default `60`).
+#'   `path_style`, `tls_config_id`) for direct client transfers against a server
+#'   with an S3 blob root. Clients can instead relay bytes without credentials.
+#' @param timeout Request and local startup timeout in seconds (default `30`).
 #' @param inline_max_bytes Maximum byte size stored inline in the control plane
-#'   (default `262144L` = 256 KiB).
+#'   (default `262144L` = 256 KiB). Sets the limit when starting a directory
+#'   coordinator. Joining an existing coordinator uses its configured limit.
 #' @param mirror_max_bytes Maximum total bytes retained in the local client
 #'   mirror before automatic LRU pruning (default `Inf`).
 #' @param insecure Allow plain `tcp://` connections to non-loopback hosts
@@ -44,7 +39,6 @@ tarshare_connect <- function(target,
                              tls = NULL,
                              obj_options = NULL,
                              timeout = 30,
-                             lease_ttl = 60,
                              inline_max_bytes = TARSHARE_INLINE_MAX,
                              mirror_max_bytes = Inf,
                              insecure = FALSE) {
@@ -53,7 +47,6 @@ tarshare_connect <- function(target,
   }
   tarshare_string(target, "target")
   tarshare_seconds(timeout, "timeout", positive = TRUE)
-  tarshare_seconds(lease_ttl, "lease_ttl", positive = TRUE)
   tarshare_flag(insecure, "insecure")
   inline_max_bytes <- tarshare_count(inline_max_bytes, "inline_max_bytes", min = 0L)
   mirror_max_bytes <- tarshare_bytes_limit(mirror_max_bytes, "mirror_max_bytes")
@@ -87,7 +80,6 @@ tarshare_connect <- function(target,
 
     store <- structure(
       list(
-        backend = "rpc",
         target = target,
         url = target,
         con = con,
@@ -100,7 +92,6 @@ tarshare_connect <- function(target,
         mirror_max_bytes = mirror_max_bytes,
         owner = owner,
         timeout = timeout,
-        lease_ttl = lease_ttl,
         inline_max_bytes = inline_max_bytes,
         client_id = paste0("c-", Sys.getpid(), "-", tarshare_rand_hex(6L)),
         direct_obj_name = NULL,
@@ -111,6 +102,7 @@ tarshare_connect <- function(target,
     )
     info <- tarshare_store_call(store, "info")
     store$inline_max_bytes <- as.integer(info$inline_max_bytes %||% inline_max_bytes)
+    store$instance_token <- info$instance_token
     store$obj_root <- info$obj_root
     store$obj_is_s3 <- isTRUE(info$obj_is_s3)
 
@@ -146,62 +138,31 @@ tarshare_connect <- function(target,
     return(store)
   }
 
-  # Serverless object-store backend (s3:// or local directory — multi-process lock-free!)
-  obj_root <- target
-  if (!is_s3) {
-    tarshare_mkdir(obj_root)
-    obj_root <- normalizePath(obj_root, winslash = "/")
+  if (is_s3) {
+    stop("Use tarshare_serve(obj_root = target) for S3 blob storage, then connect to its URL.",
+         call. = FALSE)
   }
-  if (is.null(mirror)) {
-    mirror <- if (!is_s3) {
-      file.path(obj_root, ".mirror")
-    } else {
-      file.path(tools::R_user_dir("tarshare", "cache"),
-                paste0("mirror-", substr(digest::digest(obj_root, algo = "sha256"), 1L, 12L)))
-    }
+  if (grepl("^[[:alpha:]][[:alnum:]+.-]*://", target)) {
+    stop("Unsupported tarshare URL: ", target, call. = FALSE)
   }
-  tarshare_mkdir(mirror)
-  mirror <- normalizePath(mirror, winslash = "/")
-
-  con <- Rducknng::rducknng_connect()
-  connected <- FALSE
-  on.exit({
-    if (!connected && DBI::dbIsValid(con)) {
-      try(DBI::dbDisconnect(con, shutdown = TRUE), silent = TRUE)
-    }
-  }, add = TRUE)
-  obj_name <- tarshare_next_obj_name("ts_obj")
-  if (is.null(obj_options)) {
-    DBI::dbGetQuery(con, "SELECT ducknng_obj_register(?, ?)", params = list(obj_name, obj_root))
-  } else {
-    opts_json <- as.character(jsonlite::toJSON(obj_options, auto_unbox = TRUE))
-    DBI::dbGetQuery(con, "SELECT ducknng_obj_register(?, ?, ?)", params = list(obj_name, obj_root, opts_json))
+  if (!is.null(tls) || !is.null(obj_options)) {
+    stop("Configure TLS and blob options on tarshare_serve(); directory connections use local storage.",
+         call. = FALSE)
   }
-  connected <- TRUE
-
-  structure(
-    list(
-      backend = "obj",
-      target = obj_root,
-      url = obj_root,
-      con = con,
-      obj_name = obj_name,
-      obj_root = obj_root,
-      obj_is_s3 = is_s3,
-      obj_options = obj_options,
-      tls = tls,
-      insecure = insecure,
-      direct_obj_name = obj_name,
-      mirror = mirror,
-      mirror_max_bytes = mirror_max_bytes,
-      owner = owner,
-      timeout = timeout,
-      lease_ttl = lease_ttl,
-      inline_max_bytes = inline_max_bytes,
-      client_id = paste0("c-", Sys.getpid(), "-", tarshare_rand_hex(6L))
-    ),
-    class = "tarshare_store"
+  tarshare_mkdir(target)
+  path <- normalizePath(target, winslash = "/")
+  endpoint <- tarshare_local_start(path, timeout, inline_max_bytes)
+  store <- tarshare_connect(
+    endpoint$url, mirror = mirror %||% file.path(path, ".mirror"), owner = owner,
+    timeout = timeout, inline_max_bytes = inline_max_bytes,
+    mirror_max_bytes = mirror_max_bytes
   )
+  if (!identical(store$instance_token, endpoint$instance_token)) {
+    tarshare_disconnect(store)
+    tarshare_storage_error("Local coordinator changed during connection; reconnect to the directory.")
+  }
+  store$target <- path
+  store
 }
 
 #' Disconnect a tarshare store handle
@@ -218,7 +179,7 @@ tarshare_disconnect <- function(store) {
   }
   con <- store$con
   if (!is.null(con) && DBI::dbIsValid(con)) {
-    if (identical(store$backend, "rpc") && !is.null(store$socket_id)) {
+    if (!is.null(store$socket_id)) {
       try(DBI::dbGetQuery(con, sprintf("SELECT ducknng_close_socket(%s::UBIGINT)",
                                        format(store$socket_id, scientific = FALSE))), silent = TRUE)
     }
@@ -250,7 +211,7 @@ tarshare_path <- function(store, what = c("target", "mirror")) {
 #' Using a session default store (or environment variables `TARSHARE_URL` /
 #' `TARSHARE_STORE`) lets [tar_shared()] targets stay independent of transport
 #' URLs, mirrors, and credentials so `_targets/meta/meta` never embeds secrets
-#' or invalidates when moving between local, served, and S3 stores.
+#' or invalidates when moving between directory and served connections.
 #'
 #' @param store A `tarshare_store` object, or `NULL` to clear the session default.
 #' @return For `tarshare_use_store()`, the previous default store invisibly. For
@@ -301,7 +262,7 @@ tarshare_resolve_store <- function(store = NULL) {
 
 #' @export
 print.tarshare_store <- function(x, ...) {
-  cat("<tarshare_store> [", x$backend, "] ", x$target,
+  cat("<tarshare_store> ", x$target,
       "\n  mirror: ", x$mirror,
       if (!is.null(x$owner)) paste0("\n  owner:  ", x$owner) else "",
       "\n", sep = "")
@@ -331,11 +292,8 @@ tarshare_dial_req <- function(con, url, timeout, tls_id) {
   sock
 }
 
-# Unified store protocol call (dispatches to RPC server or serverless object store).
+# All metadata operations use the coordinator protocol.
 tarshare_store_call <- function(store, verb, params = list(), body = NULL, raw_reply = FALSE) {
-  if (identical(store$backend, "obj")) {
-    return(tarshare_obj_call(store, verb, params = params, body = body))
-  }
   payload_json <- if (length(params) == 0L) {
     "{}"
   } else {
@@ -384,19 +342,6 @@ tarshare_store_upload_artifact <- function(store, packed) {
   if (!is.null(packed$inline)) return(invisible(packed$artifact_id))
   aid <- packed$artifact_id
   obj_key <- tarshare_obj_blob_key(aid)
-
-  if (identical(store$backend, "obj")) {
-    q <- sprintf(
-      "SELECT ducknng_obj_put_file(%s, %s, %s, '*', NULL) AS r",
-      tarshare_sql_quote(store$obj_name), tarshare_sql_quote(obj_key),
-      tarshare_sql_quote(packed$file_path)
-    )
-    res <- DBI::dbGetQuery(store$con, q)$r
-    if (!isTRUE(res$ok) && !isTRUE(res$conflict)) {
-      tarshare_storage_error(paste("Failed uploading artifact to object store:", aid))
-    }
-    return(invisible(aid))
-  }
 
   # RPC server: check existence first (also places upload_hold atomically if already present!)
   have <- tarshare_store_call(store, "have_artifact", list(artifact_id = aid))
@@ -450,13 +395,11 @@ tarshare_store_fetch_result <- function(store, format, artifact_id = NULL,
   if (is.null(artifact_id) || !nzchar(artifact_id)) {
     tarshare_storage_error("Result has neither inline payload nor artifact_id.")
   }
-  if (identical(store$backend, "rpc")) {
-    on.exit(
-      try(tarshare_store_call(store, "release_hold", list(artifact_id = artifact_id, kind = "read")),
-          silent = TRUE),
-      add = TRUE
-    )
-  }
+  on.exit(
+    try(tarshare_store_call(store, "release_hold", list(artifact_id = artifact_id, kind = "read")),
+        silent = TRUE),
+    add = TRUE
+  )
 
   # Check local mirror hit first for format = "file"
   if (identical(format, "file")) {
@@ -493,9 +436,6 @@ tarshare_store_fetch_result <- function(store, format, artifact_id = NULL,
   }
 
   if (!downloaded) {
-    if (identical(store$backend, "obj")) {
-      tarshare_storage_error(paste("Artifact missing in object store:", artifact_id))
-    }
     # Relay download via 4 MiB chunks
     out_con <- file(tmp, "wb")
     tryCatch({

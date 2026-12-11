@@ -8,7 +8,7 @@
 \description{
 \if{html}{\figure{logo.svg}{options: style='float: right' alt='logo' width='120'}}
 
-Content-addressed durable execution and shared caching for R and 'targets' pipelines. Computes each R expression once per normalized key across processes, projects, and hosts using either a lightweight 'DuckDB' control plane served over 'NNG' ('ducknng') or a serverless object store (local directory or 'S3'-compatible bucket via conditional PUT and monotonic epoch fencing). Supports ordered multi-step checkpointing (for both R values and file bundles), replay-mismatch detection, non-blocking durable timers and signals, async run handles, native 'data.table' and model-object serialization, two-tier LRU/TTL garbage collection, and credential-free 'targets' integration.
+Content-addressed durable execution and shared caching for R and 'targets' pipelines. Computes each R expression once per normalized key across processes, projects, and hosts using a lightweight 'DuckDB' control plane served over 'NNG' ('ducknng'), with local directory or 'S3'-compatible blob storage. Directory connections start or join a persistent local coordinator. Supports ordered multi-step checkpointing (for both R values and file bundles), replay-mismatch detection, non-blocking durable timers and signals, async run handles, native 'data.table' and model-object serialization, two-tier LRU/TTL garbage collection, and credential-free 'targets' integration.
 }
 \seealso{
 Useful links:

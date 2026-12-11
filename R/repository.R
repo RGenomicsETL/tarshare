@@ -83,9 +83,7 @@ tarshare_cas_put_file <- function(store, key, path) {
     if (!isTRUE(res$ok) && !isTRUE(res$conflict)) {
       tarshare_storage_error(paste("CAS upload failed for key:", key))
     }
-    if (identical(store$backend, "rpc")) {
-      tarshare_store_call(store, "cas_commit", list(key = key))
-    }
+    tarshare_store_call(store, "cas_commit", list(key = key))
     return(invisible(NULL))
   }
   # RPC chunk relay fallback using dedicated cas_* verbs (isolated from run-GC, handles 0-byte files)
@@ -157,11 +155,6 @@ tarshare_cas_has_key <- function(store, key) {
 
 tarshare_cas_list_keys <- function(store, keys) {
   if (length(keys) == 0L) return(character())
-  if (!is.null(store$direct_obj_name)) {
-    df <- tarshare_obj_ls_all(store$con, store$direct_obj_name, "cas/")
-    present <- basename(df$key)
-    return(intersect(keys, present))
-  }
   res <- tarshare_store_call(store, "cas_list", list(keys = as.list(as.character(keys))))
   if (is.null(res) || length(res) == 0L) return(character())
   intersect(keys, unlist(res, use.names = FALSE))

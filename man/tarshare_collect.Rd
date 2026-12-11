@@ -9,7 +9,6 @@ tarshare_collect(
   max_bytes = 0,
   max_age = Inf,
   run_ttl = 86400,
-  grace = 0,
   dry_run = FALSE
 )
 }
@@ -24,10 +23,6 @@ an LRU warm cache (default \code{0}, evicting all unpinned runs).}
 
 \item{run_ttl}{Maximum age in seconds for unleased non-published runs before
 reaping (default \code{86400}).}
-
-\item{grace}{Minimum age in seconds before sweeping unreferenced blobs on
-serverless object stores, protecting concurrent in-flight uploads
-(default \code{0}).}
 
 \item{dry_run}{If \code{TRUE}, report what would be collected without deleting.}
 }

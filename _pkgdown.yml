@@ -40,7 +40,7 @@ reference:
   - tarshare_status
   - tarshare_worker
 - title: Stores and servers
-  desc: Connect to serverless local/S3 object stores or serve a DuckDB + ducknng control plane.
+  desc: Start a persistent local coordinator or connect to a served DuckDB + ducknng control plane.
   contents:
   - tarshare_connect
   - tarshare_disconnect

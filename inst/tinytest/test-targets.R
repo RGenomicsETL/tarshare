@@ -32,6 +32,7 @@ writeLines(c(
   ")"
 ), "_targets.R")
 
+on.exit(tarshare_stop(file.path(tmp, "store1_secret_path")), add = TRUE, after = FALSE)
 st1 <- tarshare_connect(file.path(tmp, "store1_secret_path"), mirror = file.path(tmp, "mirror_cache"), owner = "pipelineA")
 on.exit({ tarshare_use_store(NULL); tarshare_disconnect(st1) }, add = TRUE)
 tarshare_use_store(st1)

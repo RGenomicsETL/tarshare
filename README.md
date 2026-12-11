@@ -14,11 +14,14 @@
 
 `tarshare` provides content-addressed durable execution and shared result caching for R and [`targets`](https://docs.ropensci.org/targets/) pipelines.
 
-Each computation is keyed by its normalized AST, explicit inputs, helper closures, package versions, execution context, output format, and reproducible RNG seed. Results are computed once per key and shared across processes, projects, and hosts using one uniform API over three backends:
+Each computation has a key derived from its normalized AST, inputs, helper closures, package versions, execution context, output format, and RNG seed.
 
-- **Served control plane (`tarshare_serve()`)**: a lightweight DuckDB metadata store over NNG (`ducknng`) with connection-scoped leases, mutual TLS (`auth_mode = 2`) with peer allowlists, inline storage for small values (`<= 256 KiB`), and direct or chunk-relayed CAS blobs (local directory or S3).
-- **Serverless local directory (`tarshare_connect("/shared/dir")`)**: multi-process, lock-free sharing with zero server process and zero DuckDB file lock via atomic POSIX `link()`/`rename()` conditional puts (`ducknng_obj_*`).
-- **Serverless S3 object store (`tarshare_connect("s3://bucket/prefix", obj_options = ...)`)**: zero-server coordination directly over AWS S3, MinIO, Cloudflare R2, or GCS S3-interop using pure-C SigV4 conditional PUT (`If-None-Match: *` and `If-Match: <etag>`) and monotonic epoch fencing.
+One ducknng coordinator owns the DuckDB metadata store. It provides connection-scoped leases, epoch fencing, pins, and read/upload holds. Blob storage can use a local directory or an S3-compatible bucket.
+
+- **Directory connection:** `tarshare_connect("/local/cache")` starts or joins a persistent coordinator for processes on one host. It survives client disconnection and the launching R session. Use `tarshare_stop("/local/cache")` for explicit shutdown. Startup and shutdown use OS file locks.
+- **Served connection:** `tarshare_serve()` exposes the same protocol to clients through a served URL. Configure TLS and peer allowlists for remote access. Set `obj_root` and `obj_options` on the server to select blob storage.
+
+Small values (`<= 256 KiB`) stay inline. Clients transfer large blobs directly when storage is accessible, or relay bytes through the coordinator without storage credentials.
 
 ## Installation
 
@@ -50,6 +53,7 @@ coef(fit)
 #>           2           3
 
 tarshare_disconnect(st)
+tarshare_stop(dir_store)
 unlink(dir_store, recursive = TRUE)
 ```
 
@@ -87,6 +91,7 @@ tarshare_await(h, timeout = 2)
 #> [1] "ci-bot"
 
 tarshare_disconnect(st)
+tarshare_stop(dir_dur)
 unlink(dir_dur, recursive = TRUE)
 ```
 

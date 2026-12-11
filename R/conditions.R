@@ -56,15 +56,6 @@ tarshare_is_safe_key <- function(value) {
     grepl("^[A-Za-z0-9._-]+$", value) && !grepl("..", value, fixed = TRUE)
 }
 
-tarshare_valid_key <- function(value, name = "key") {
-  tarshare_string(value, name)
-  if (grepl("[\x01-\x1f\x7f]", value) || grepl("/", value, fixed = TRUE) ||
-      grepl("\\", value, fixed = TRUE) || grepl("..", value, fixed = TRUE)) {
-    stop(name, " must not contain '/', '\\', '..', or control characters.", call. = FALSE)
-  }
-  invisible(value)
-}
-
 tarshare_flag <- function(value, name) {
   if (!is.logical(value) || length(value) != 1L || is.na(value)) {
     stop(name, " must be TRUE or FALSE.", call. = FALSE)

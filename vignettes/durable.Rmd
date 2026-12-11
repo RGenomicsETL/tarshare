@@ -63,5 +63,6 @@ suppressMessages(tarshare_worker(st, handlers, max_runs = 1L, idle_timeout = 1))
 tarshare_await(h_wait, timeout = 2)
 
 tarshare_disconnect(st)
+tarshare_stop(tmp)
 unlink(tmp, recursive = TRUE)
 ```

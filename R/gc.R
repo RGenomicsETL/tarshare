@@ -127,9 +127,6 @@ tarshare_sync_targets <- function(store = NULL, targets_store = "_targets", owne
 #'   (default `Inf`).
 #' @param run_ttl Maximum age in seconds for unleased non-published runs before
 #'   reaping (default `86400`).
-#' @param grace Minimum age in seconds before sweeping unreferenced blobs on
-#'   serverless object stores, protecting concurrent in-flight uploads
-#'   (default `0`).
 #' @param dry_run If `TRUE`, report what would be collected without deleting.
 #' @return A named list summarizing `evicted_runs`, `reaped_open_runs`,
 #'   `deleted_artifacts`, `freed_bytes`, `retained_runs`, `retained_bytes`, and
@@ -139,7 +136,6 @@ tarshare_collect <- function(store = NULL,
                              max_bytes = 0,
                              max_age = Inf,
                              run_ttl = 86400,
-                             grace = 0,
                              dry_run = FALSE) {
   own_store <- !inherits(store, "tarshare_store") && !is.null(store)
   st <- tarshare_resolve_store(store)
@@ -147,14 +143,12 @@ tarshare_collect <- function(store = NULL,
   max_bytes <- tarshare_bytes_limit(max_bytes, "max_bytes")
   tarshare_seconds(max_age, "max_age", allow_inf = TRUE)
   tarshare_seconds(run_ttl, "run_ttl", allow_inf = TRUE)
-  tarshare_seconds(grace, "grace", allow_inf = FALSE)
   tarshare_flag(dry_run, "dry_run")
 
   tarshare_store_call(st, "collect", list(
     max_bytes = if (is.finite(max_bytes)) as.numeric(max_bytes) else NULL,
     max_age_ms = if (is.finite(max_age)) as.numeric(max_age * 1000) else NULL,
     run_ttl_ms = if (is.finite(run_ttl)) as.numeric(run_ttl * 1000) else NULL,
-    grace_ms = as.numeric(grace * 1000),
     dry_run = dry_run
   ))
 }

@@ -54,5 +54,6 @@ tarshare_sync_pins(st, c(k1), owner = "prod")
 tarshare_collect(st, max_bytes = 0)
 
 tarshare_disconnect(st)
+tarshare_stop(tmp)
 unlink(tmp, recursive = TRUE)
 ```

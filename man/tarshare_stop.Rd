@@ -4,10 +4,14 @@
 \alias{tarshare_stop}
 \title{Stop a served tarshare store}
 \usage{
-tarshare_stop(server)
+tarshare_stop(server, timeout = 30)
 }
 \arguments{
-\item{server}{A \code{\link[=tarshare_serve]{tarshare_serve()}} result.}
+\item{server}{A \code{\link[=tarshare_serve]{tarshare_serve()}} result, or a directory path used with
+\code{\link[=tarshare_connect]{tarshare_connect()}}. Stopping a directory coordinator disconnects all its
+clients. The next directory connection starts a new coordinator.}
+
+\item{timeout}{Maximum seconds to wait for a directory coordinator to stop.}
 }
 \value{
 \code{NULL}, invisibly.

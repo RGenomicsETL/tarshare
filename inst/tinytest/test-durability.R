@@ -129,9 +129,10 @@ st_rpc <- tarshare_connect(srv$url, mirror = file.path(tmp, "m_rpc"), owner = "d
 on.exit(tarshare_disconnect(st_rpc), add = TRUE)
 check_durability("rpc", st_rpc)
 
+on.exit(tarshare_stop(file.path(tmp, "obj")), add = TRUE, after = FALSE)
 st_obj <- tarshare_connect(file.path(tmp, "obj"), mirror = file.path(tmp, "m_obj"), owner = "dur")
 on.exit(tarshare_disconnect(st_obj), add = TRUE)
-check_durability("local_obj", st_obj)
+check_durability("local", st_obj)
 
 # 6. Disconnect releases held server lease immediately (pipe-close hook)
 st_drop <- tarshare_connect(srv$url, mirror = file.path(tmp, "m_drop"))
@@ -152,13 +153,11 @@ repeat {
 expect_identical(claim_take$state, "leased")
 expect_true(as.numeric(claim_take$epoch) > as.numeric(claim_drop$epoch))
 
-# 7. Async handles: tarshare_start + tarshare_all + tarshare_race (if callr installed)
-if (requireNamespace("callr", quietly = TRUE)) {
-  h1 <- tarshare_start({ Sys.sleep(0.1); x + 100 }, store = st_obj, inputs = list(x = 1))
-  h2 <- tarshare_start({ x + 200 }, store = st_obj, inputs = list(x = 2))
-  race <- tarshare_race(list(h1, h2), timeout = 15)
-  vals <- tarshare_all(list(h1, h2), timeout = 15)
-  expect_identical(vals, list(101, 202))
-  expect_true(race$value %in% c(101, 202))
-}
+# Async handles support both all-results and first-result waits.
+h1 <- tarshare_start({ Sys.sleep(0.1); x + 100 }, store = st_obj, inputs = list(x = 1))
+h2 <- tarshare_start({ x + 200 }, store = st_obj, inputs = list(x = 2))
+race <- tarshare_race(list(h1, h2), timeout = 15)
+vals <- tarshare_all(list(h1, h2), timeout = 15)
+expect_identical(vals, list(101, 202))
+expect_true(race$value %in% c(101, 202))
 })

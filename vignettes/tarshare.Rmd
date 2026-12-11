@@ -11,11 +11,11 @@ vignette: >
 knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
 ```
 
-`tarshare` shares content-addressed R computations across processes, projects, and hosts. It runs identically over three backends:
+`tarshare` shares content-addressed R computations across processes, projects, and hosts through one DuckDB + ducknng coordinator.
 
-1. A serverless local directory (`tarshare_connect("/shared/dir")`) with lock-free multi-process CAS.
-2. A serverless S3 bucket (`tarshare_connect("s3://bucket/prefix", obj_options = ...)`).
-3. A served DuckDB + `ducknng` control plane (`tarshare_serve()`) with connection-scoped leases and mutual TLS.
+A directory connection starts or joins a persistent coordinator on the local host. The coordinator survives the launching R session. Use `tarshare_stop(path)` for explicit shutdown.
+
+For clients on multiple hosts, use `tarshare_serve()` and connect to its URL. Configure TLS and local or S3-compatible blob storage on the server.
 
 ## Shared computations
 
@@ -36,6 +36,7 @@ fit <- suppressMessages(tarshare_run(lm(y ~ x, data = df), store = st, inputs = 
 coef(fit)
 
 tarshare_disconnect(st)
+tarshare_stop(store_dir)
 unlink(store_dir, recursive = TRUE)
 ```
 
@@ -53,7 +54,7 @@ tarshare_stop(srv)
 
 ## Integration with `targets`
 
-Register a session default store with `tarshare_use_store()` (or set `TARSHARE_URL` / `TARSHARE_STORE`), then wrap targets with `tar_shared()`. Transport URLs and credentials stay out of `_targets/meta/meta`, so switching between local, served, and S3 stores does not invalidate up-to-date targets.
+Register a session default store with `tarshare_use_store()` (or set `TARSHARE_URL` / `TARSHARE_STORE`), then wrap targets with `tar_shared()`. Transport URLs and credentials stay out of `_targets/meta/meta`, so switching between directory and served connections does not invalidate up-to-date targets.
 
 ```r
 library(targets)

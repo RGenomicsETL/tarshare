@@ -635,10 +635,6 @@ tarshare_start <- function(expr,
                            key = NULL,
                            parent = NULL,
                            env = parent.frame()) {
-  if (!requireNamespace("callr", quietly = TRUE)) {
-    stop("tarshare_start() requires the 'callr' package; use tarshare_dispatch() + tarshare_worker() otherwise.",
-         call. = FALSE)
-  }
   expr_sub <- substitute(expr)
   format <- match.arg(format)
   profile <- match.arg(profile)
@@ -703,7 +699,6 @@ tarshare_start <- function(expr,
     profile = profile,
     key = key,
     parent_key = parent_key,
-    lease_ttl = st$lease_ttl,
     inline_max_bytes = st$inline_max_bytes
   )
 
@@ -712,7 +707,7 @@ tarshare_start <- function(expr,
       st_bg <- tarshare::tarshare_connect(
         target = a$target, mirror = a$mirror, owner = a$owner,
         tls = a$tls, obj_options = a$obj_options, insecure = a$insecure,
-        timeout = a$timeout, lease_ttl = a$lease_ttl,
+        timeout = a$timeout,
         inline_max_bytes = a$inline_max_bytes
       )
       on.exit(tarshare::tarshare_disconnect(st_bg), add = TRUE)

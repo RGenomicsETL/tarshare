@@ -99,9 +99,10 @@ expect_identical(val_fetched[1:3], c(10.9, 10.9, 10.9))
 gc_after <- tarshare_collect(st_rpc, max_bytes = 0)
 expect_true(gc_after$deleted_artifacts >= 1L)
 
-# Serverless local dir GC check
+# Directory clients use the same GC protocol.
 obj_dir <- file.path(tmp, "obj")
+on.exit(tarshare_stop(obj_dir), add = TRUE, after = FALSE)
 st_obj <- tarshare_connect(obj_dir, mirror = file.path(tmp, "m_obj"))
 on.exit(tarshare_disconnect(st_obj), add = TRUE)
-check_gc("local_obj", st_obj, file.path(obj_dir, "blobs"))
+check_gc("local", st_obj, file.path(obj_dir, "blobs"))
 })

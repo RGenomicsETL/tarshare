@@ -9,6 +9,11 @@
 .tarshare_state$obj_counter <- 0L
 .tarshare_state$local_con <- NULL
 
+tarshare_obj_blob_key <- function(artifact_id) {
+  tarshare_valid_sha256(artifact_id)
+  paste0("blobs/", substr(artifact_id, 1L, 2L), "/", artifact_id)
+}
+
 tarshare_next_obj_name <- function(prefix = "ts_obj") {
   .tarshare_state$obj_counter <- .tarshare_state$obj_counter + 1L
   sprintf("%s_%d_%d", prefix, Sys.getpid(), .tarshare_state$obj_counter)

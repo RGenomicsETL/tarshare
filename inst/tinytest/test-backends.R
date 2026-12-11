@@ -58,15 +58,16 @@ on.exit(tarshare_disconnect(st_relay), add = TRUE)
 st_relay$direct_obj_name <- NULL
 check_backend("rpc_relay", st_relay, tmp)
 
-# 3. Serverless local directory object store (zero server, multi-process lock-free!)
+# Directory clients share a persistent local coordinator.
 dir_store <- file.path(tmp, "local_obj")
+on.exit(tarshare_stop(dir_store), add = TRUE, after = FALSE)
 st_obj1 <- tarshare_connect(dir_store, mirror = file.path(tmp, "m_obj1"), owner = "o1")
 st_obj2 <- tarshare_connect(dir_store, mirror = file.path(tmp, "m_obj2"), owner = "o2")
 on.exit(tarshare_disconnect(st_obj1), add = TRUE)
 on.exit(tarshare_disconnect(st_obj2), add = TRUE)
 check_backend("local_obj", st_obj1, tmp)
 
-# Cross-handle sharing with zero DuckDB lock
+# Independent handles share one coordinator and published results.
 shared_val <- ts_quiet_run(tarshare_run(x * 3 + nchar(lbl), store = st_obj2, inputs = list(x = 14, lbl = "local_obj")))
 expect_identical(shared_val, 42 + nchar("local_obj"))
 

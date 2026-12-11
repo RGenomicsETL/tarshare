@@ -45,9 +45,14 @@ s3_opts <- list(
   path_style = TRUE
 )
 
-# 1. Serverless S3 store (SigV4 conditional PUT + epoch fencing + durable steps + physical S3 GC)
-st_s3 <- tarshare_connect("s3://tsbucket/serverless", mirror = file.path(tmp, "m_s3"),
+# Direct S3 transfers share the coordinator's durable protocol and GC.
+srv_s3 <- tarshare_serve(path = file.path(tmp, "srv_direct"),
+                         obj_root = "s3://tsbucket/direct", obj_options = s3_opts,
+                         collect_every = Inf)
+on.exit(tarshare_stop(srv_s3), add = TRUE)
+st_s3 <- tarshare_connect(srv_s3$url, mirror = file.path(tmp, "m_s3"),
                           owner = "s3o", obj_options = s3_opts)
+expect_true(!is.null(st_s3$direct_obj_name))
 on.exit(tarshare_disconnect(st_s3), add = TRUE)
 
 expect_identical(ts_quiet_run(tarshare_run(x + 7, store = st_s3, inputs = list(x = 35))), 42)
@@ -70,7 +75,7 @@ tarshare_release(st_s3, owner = "s3o")
 gc_res <- tarshare_collect(st_s3, max_bytes = 0)
 expect_true(gc_res$evicted_runs >= 2L && gc_res$deleted_artifacts >= 1L)
 
-# 2. Served store backed by MinIO S3 blobs with pure NNG RPC relay (client has no S3 creds!)
+# Clients without S3 credentials relay bytes through the coordinator.
 srv <- tarshare_serve(path = file.path(tmp, "srv"), obj_root = "s3://tsbucket/served",
                       obj_options = s3_opts, collect_every = Inf)
 on.exit(tarshare_stop(srv), add = TRUE)

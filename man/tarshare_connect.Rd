@@ -11,19 +11,18 @@ tarshare_connect(
   tls = NULL,
   obj_options = NULL,
   timeout = 30,
-  lease_ttl = 60,
   inline_max_bytes = TARSHARE_INLINE_MAX,
   mirror_max_bytes = Inf,
   insecure = FALSE
 )
 }
 \arguments{
-\item{target}{Store URL, \verb{s3://bucket/prefix} URI, local directory path, or
-a \code{tarshare_server} object returned by \code{\link[=tarshare_serve]{tarshare_serve()}}.}
+\item{target}{Served URL, local directory path, or a \code{tarshare_server} object
+returned by \code{\link[=tarshare_serve]{tarshare_serve()}}.}
 
 \item{mirror}{Local directory where downloaded \code{format = "file"} results and
 cached artifacts are materialized. Defaults to a per-store cache under
-\code{tools::R_user_dir("tarshare", "cache")} (or \verb{<target>/mirror} for local
+\code{tools::R_user_dir("tarshare", "cache")} (or \verb{<target>/.mirror} for local
 directories).}
 
 \item{owner}{Default retention owner for this handle (see \code{\link[=tarshare_owner]{tarshare_owner()}}).
@@ -35,16 +34,14 @@ is passed per call.}
 
 \item{obj_options}{Optional named list of \code{ducknng_obj_register()} options
 (\code{endpoint}, \code{region}, \code{access_key}, \code{secret_key}, \code{session_token},
-\code{path_style}, \code{tls_config_id}) for \verb{s3://} stores or for direct client S3
-data-plane transfers against a server using an S3 blob root.}
+\code{path_style}, \code{tls_config_id}) for direct client transfers against a server
+with an S3 blob root. Clients can instead relay bytes without credentials.}
 
-\item{timeout}{Request timeout in seconds (default \code{30}).}
-
-\item{lease_ttl}{Lease duration in seconds for serverless object-store
-backends (default \code{60}).}
+\item{timeout}{Request and local startup timeout in seconds (default \code{30}).}
 
 \item{inline_max_bytes}{Maximum byte size stored inline in the control plane
-(default \code{262144L} = 256 KiB).}
+(default \code{262144L} = 256 KiB). Sets the limit when starting a directory
+coordinator. Joining an existing coordinator uses its configured limit.}
 
 \item{mirror_max_bytes}{Maximum total bytes retained in the local client
 mirror before automatic LRU pruning (default \code{Inf}).}
@@ -56,17 +53,12 @@ mirror before automatic LRU pruning (default \code{Inf}).}
 A \code{tarshare_store} object.
 }
 \description{
-Opens a client handle to a tarshare store. Three target forms are supported
-uniformly through the same API:
-\itemize{
-\item \strong{Served store (\verb{tcp://}, \verb{tls+tcp://}, \verb{ipc://}, \verb{inproc://}, or a
-\code{\link[=tarshare_serve]{tarshare_serve()}} object):} connects over NNG with persistent socket
-leases, mTLS, and direct object-store or streaming RPC artifact transfer.
-\item \strong{Serverless local directory path:} coordinates concurrently across
-multiple R processes with zero DuckDB file lock and zero server process
-using atomic POSIX \code{link()}/\code{rename()} CAS via \verb{ducknng_obj_*}.
-\item \strong{Serverless S3 object store (\verb{s3://bucket/prefix}):} coordinates directly
-over AWS S3, MinIO, Cloudflare R2, or GCS S3-interop using SigV4
-conditional PUT (\verb{If-None-Match: *} and \verb{If-Match: <etag>}) + epoch fencing.
+Every handle connects to a ducknng coordinator with connection-scoped leases.
+A directory path starts or joins a persistent coordinator on the local host.
+The coordinator survives client disconnection and the launching R session.
+Stop it explicitly with \code{tarshare_stop(path)}.
 }
+\details{
+Use a served URL for clients on multiple hosts. Configure local or S3 blob
+storage with \code{\link[=tarshare_serve]{tarshare_serve()}}.
 }

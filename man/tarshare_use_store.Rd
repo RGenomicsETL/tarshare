@@ -20,5 +20,5 @@ For \code{tarshare_use_store()}, the previous default store invisibly. For
 Using a session default store (or environment variables \code{TARSHARE_URL} /
 \code{TARSHARE_STORE}) lets \code{\link[=tar_shared]{tar_shared()}} targets stay independent of transport
 URLs, mirrors, and credentials so \verb{_targets/meta/meta} never embeds secrets
-or invalidates when moving between local, served, and S3 stores.
+or invalidates when moving between directory and served connections.
 }

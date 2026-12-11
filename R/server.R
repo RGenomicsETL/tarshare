@@ -203,12 +203,20 @@ tarshare_serve <- function(path = NULL,
 
 #' Stop a served tarshare store
 #'
-#' @param server A [tarshare_serve()] result.
+#' @param server A [tarshare_serve()] result, or a directory path used with
+#'   [tarshare_connect()]. Stopping a directory coordinator disconnects all its
+#'   clients. The next directory connection starts a new coordinator.
+#' @param timeout Maximum seconds to wait for a directory coordinator to stop.
 #' @return `NULL`, invisibly.
 #' @export
-tarshare_stop <- function(server) {
+tarshare_stop <- function(server, timeout = 30) {
+  tarshare_seconds(timeout, "timeout", positive = TRUE)
+  if (is.character(server)) {
+    tarshare_string(server, "server")
+    return(tarshare_local_stop(server, timeout))
+  }
   if (!inherits(server, "tarshare_server")) {
-    stop("server must be a tarshare_serve() result.", call. = FALSE)
+    stop("server must be a tarshare_serve() result or local directory path.", call. = FALSE)
   }
   con <- server$con
   if (!is.null(con) && DBI::dbIsValid(con)) {
@@ -245,7 +253,7 @@ tarshare_server_sql <- function(con, ...) {
       if (grepl("Could not set lock on file", msg, fixed = TRUE)) {
         tarshare_storage_error(
           paste0("The store database is open in another process; ",
-                 "use tarshare_serve() or a directory object store to share across processes: ", msg),
+                 "connect to its served URL or use tarshare_connect(path) to share across processes: ", msg),
           parent = error
         )
       }

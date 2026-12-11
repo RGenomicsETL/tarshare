@@ -11,9 +11,9 @@ vignette: >
 knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
 ```
 
-## Cross-project cache sharing over a directory or S3 bucket
+## Cross-project cache sharing on one host
 
-Multiple pipelines can share a single directory on a shared filesystem or an S3 bucket without running a central server:
+Multiple pipelines on one host can share a directory. Directory connections start or join one persistent coordinator:
 
 ```{r cross}
 library(tarshare)
@@ -25,23 +25,25 @@ st_b <- tarshare_connect(shared, owner = "project-b")
 # Project A computes a reference transformation once
 ref_a <- suppressMessages(tarshare_run(mean(vals), store = st_a, inputs = list(vals = 1:100)))
 
-# Project B gets an immediate cache hit with zero file-lock contention
+# Project B reads the published result through the same coordinator.
 ref_b <- suppressMessages(tarshare_run(mean(x), store = st_b, inputs = list(x = 1:100)))
 identical(ref_a, ref_b)
 
 tarshare_disconnect(st_a)
 tarshare_disconnect(st_b)
+tarshare_stop(shared)
 unlink(shared, recursive = TRUE)
 ```
 
-## S3-backed serverless team cache
+## S3-backed team cache
 
-Point every workstation and CI runner at one bucket prefix with `obj_options`:
+Configure S3 blob storage on a coordinator, then connect clients to its served URL.
+Clients can relay bytes without S3 credentials.
 
 ```r
-st <- tarshare_connect(
-  "s3://genomics-cache/shared-v2",
-  owner = "cohort-analysis",
+srv <- tarshare_serve(
+  path = "/local/tarshare-metadata",
+  obj_root = "s3://genomics-cache/shared-v2",
   obj_options = list(
     endpoint = "https://s3.us-east-1.amazonaws.com",
     region = "us-east-1",
@@ -49,7 +51,10 @@ st <- tarshare_connect(
     secret_key = Sys.getenv("AWS_SECRET_ACCESS_KEY")
   )
 )
+st <- tarshare_connect(srv$url, owner = "cohort-analysis")
 ```
+
+This example listens on loopback. For clients on other hosts, configure a network URL, mutual TLS, and peer allowlists.
 
 ## Retrying flaky external APIs inside a durable run
 
@@ -69,5 +74,6 @@ val <- suppressMessages(tarshare_run({
 c(val = val, attempts = attempt)
 
 tarshare_disconnect(st)
+tarshare_stop(tmp)
 unlink(tmp, recursive = TRUE)
 ```

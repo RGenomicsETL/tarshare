@@ -115,10 +115,10 @@ expect_error(
   "Nested tarshare_step"
 )
 
-# 7. Atomic tarshare_wait_signal (pre-queued) + tarshare_sleep on BOTH RPC and serverless obj
+# Pre-queued signals and timers work through URL and directory connections.
 dir_obj <- tempfile("ts-obj-hard-")
 st_obj <- tarshare_connect(dir_obj, owner = "obj-hard")
-on.exit({ tarshare_disconnect(st_obj); unlink(dir_obj, recursive = TRUE) }, add = TRUE)
+on.exit({ tarshare_disconnect(st_obj); tarshare_stop(dir_obj); unlink(dir_obj, recursive = TRUE) }, add = TRUE)
 
 for (st_cur in list(st_direct, st_obj)) {
   sig_key <- paste0("sig-pre-", substr(tarshare_owner(), 7L, 14L))

@@ -50,5 +50,6 @@ readLines(out_paths)
 tarshare_mirror_prune(st, max_bytes = 0)
 
 tarshare_disconnect(st)
+tarshare_stop(file.path(tmp, "store"))
 unlink(tmp, recursive = TRUE)
 ```
