@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="755" viewBox="0 0 900 755" role="img" aria-labelledby="title description">
+  <title id="title">Tarshare connections, metadata, and blob transfers</title>
+  <desc id="description">Choose a directory-managed connection or an explicit server URL. Both use the same protocol. One ducknng coordinator owns DuckDB metadata, leases, fencing epochs, pins, and read/upload holds. Small objects stay inline. Clients transfer bulk bytes directly when they can access storage, or relay through the coordinator without client storage credentials. Blob storage is a local directory or an S3-compatible bucket.</desc>
+  <defs>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; fill: #17283e; }
+      .heading { font-size: 21px; font-weight: 700; }
+      .title { font-size: 19px; font-weight: 700; }
+      .body { font-size: 17px; }
+      .code { font-family: "DejaVu Sans Mono", monospace; font-size: 16px; }
+      .small { font-size: 14px; }
+      .control { fill: none; stroke: #445d7a; stroke-width: 2.8; }
+      .direct { fill: none; stroke: #087c59; stroke-width: 3; }
+      .relay { fill: none; stroke: #b55a18; stroke-width: 3; stroke-dasharray: 8 5; }
+      .direct-label { fill: #086347; }
+      .relay-label { fill: #934610; }
+    </style>
+    <marker id="control-arrow" viewBox="0 0 9 9" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M 0 0 L 9 4.5 L 0 9 Z" fill="#445d7a"/>
+    </marker>
+    <marker id="direct-arrow" viewBox="0 0 9 9" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M 0 0 L 9 4.5 L 0 9 Z" fill="#087c59"/>
+    </marker>
+    <marker id="relay-arrow" viewBox="0 0 9 9" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M 0 0 L 9 4.5 L 0 9 Z" fill="#b55a18"/>
+    </marker>
+  </defs>
+  <rect width="900" height="755" rx="12" fill="#ffffff"/>
+
+  <g id="connection-setup">
+    <text x="30" y="30" class="heading">Connect: choose one setup</text>
+    <rect x="30" y="50" width="405" height="165" rx="12" fill="#edf4fb" stroke="#9db3cb"/>
+    <text x="50" y="84" class="title">Directory connection · one host</text>
+    <text x="50" y="116" class="code">tarshare_connect("/local/cache")</text>
+    <text x="50" y="146" class="body">Auto-start or join · OS file locks</text>
+    <text x="50" y="170" class="body">Survives client and launcher exit</text>
+    <text x="50" y="195" class="code">tarshare_stop("/local/cache")</text>
+
+    <rect x="460" y="50" width="415" height="165" rx="12" fill="#edf4fb" stroke="#9db3cb"/>
+    <text x="480" y="84" class="title">Served connection</text>
+    <text x="480" y="116" class="code">srv &lt;- tarshare_serve()</text>
+    <text x="480" y="142" class="code">tarshare_connect(srv$url)</text>
+    <text x="480" y="170" class="body">TLS + peer allowlists for remote access</text>
+    <text x="480" y="195" class="body">Configure storage on the server</text>
+    <text x="450" y="246" text-anchor="middle" class="body">Both setups use the same client protocol.</text>
+  </g>
+
+  <g id="metadata-authority">
+    <text x="30" y="290" class="heading">One metadata authority · two blob paths</text>
+    <rect x="30" y="322" width="225" height="110" rx="12" fill="#f2f5f8" stroke="#9aabbb"/>
+    <text x="142" y="365" text-anchor="middle" class="title">R clients</text>
+    <text x="142" y="397" text-anchor="middle" class="body">Keys + results</text>
+
+    <rect x="335" y="322" width="280" height="165" rx="12" fill="#e6eefb" stroke="#577aa8" stroke-width="2"/>
+    <text x="475" y="351" text-anchor="middle" class="title">One coordinator</text>
+    <text x="475" y="377" text-anchor="middle" class="body">ducknng</text>
+    <text x="475" y="405" text-anchor="middle" class="body">Connection-scoped leases</text>
+    <text x="475" y="432" text-anchor="middle" class="body">Epoch fencing</text>
+    <text x="475" y="459" text-anchor="middle" class="body">Pins + read/upload holds</text>
+
+    <rect x="675" y="322" width="200" height="165" rx="12" fill="#edf4fb" stroke="#9db3cb"/>
+    <text x="775" y="351" text-anchor="middle" class="title">DuckDB</text>
+    <text x="775" y="377" text-anchor="middle" class="body">Metadata store</text>
+    <text x="775" y="411" text-anchor="middle" class="body">Runs + checkpoints</text>
+    <text x="775" y="444" text-anchor="middle" class="body">Inline objects</text>
+    <text x="775" y="469" text-anchor="middle" class="body">≤ 256 KiB by default</text>
+
+    <path d="M 255 377 H 335" class="control" marker-start="url(#control-arrow)" marker-end="url(#control-arrow)"/>
+    <text x="295" y="359" text-anchor="middle" class="small">RPC</text>
+    <text x="295" y="405" text-anchor="middle" class="small">metadata</text>
+    <text x="295" y="425" text-anchor="middle" class="small">+ inline</text>
+    <path d="M 615 377 H 675" class="control" marker-start="url(#control-arrow)" marker-end="url(#control-arrow)"/>
+    <text x="645" y="359" text-anchor="middle" class="small">SQL</text>
+  </g>
+
+  <g id="blob-storage">
+    <rect x="335" y="617" width="540" height="110" rx="12" fill="#eaf5ee" stroke="#7aa98d"/>
+    <text x="605" y="650" text-anchor="middle" class="title">Blob storage: large objects + file bundles</text>
+    <text x="605" y="681" text-anchor="middle" class="body">Local directory OR S3-compatible bucket</text>
+    <text x="605" y="707" text-anchor="middle" class="small">Separate from the metadata store</text>
+  </g>
+
+  <g id="direct-transfer">
+    <path d="M 30 377 H 12 V 672 H 335" class="direct" marker-start="url(#direct-arrow)" marker-end="url(#direct-arrow)"/>
+    <text x="30" y="595" class="title direct-label">DIRECT bytes</text>
+    <text x="30" y="624" class="body direct-label">Client can access storage</text>
+  </g>
+
+  <g id="relay-transfer">
+    <path d="M 142 432 V 546 H 420 V 487" class="relay" marker-start="url(#relay-arrow)" marker-end="url(#relay-arrow)"/>
+    <text x="185" y="521" class="title relay-label">RELAY bytes</text>
+    <text x="185" y="575" class="body relay-label">No client storage credentials</text>
+    <path d="M 560 487 V 617" class="relay" marker-start="url(#relay-arrow)" marker-end="url(#relay-arrow)"/>
+    <text x="580" y="552" class="body relay-label">Coordinator transfers bytes</text>
+  </g>
+</svg>

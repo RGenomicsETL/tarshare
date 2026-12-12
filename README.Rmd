@@ -22,12 +22,9 @@ knitr::opts_chunk$set(
 
 Each computation has a key derived from its normalized AST, inputs, helper closures, package versions, execution context, output format, and RNG seed.
 
-One ducknng coordinator owns the DuckDB metadata store. It provides connection-scoped leases, epoch fencing, pins, and read/upload holds. Blob storage can use a local directory or an S3-compatible bucket.
+![One coordinator for metadata, with direct and relayed paths to blob storage.](man/figures/architecture.svg)
 
-- **Directory connection:** `tarshare_connect("/local/cache")` starts or joins a persistent coordinator for processes on one host. It survives client disconnection and the launching R session. Use `tarshare_stop("/local/cache")` for explicit shutdown. Startup and shutdown use OS file locks.
-- **Served connection:** `tarshare_serve()` exposes the same protocol to clients through a served URL. Configure TLS and peer allowlists for remote access. Set `obj_root` and `obj_options` on the server to select blob storage.
-
-Small values (`<= 256 KiB`) stay inline. Clients transfer large blobs directly when storage is accessible, or relay bytes through the coordinator without storage credentials.
+See [Operations](https://rgenomicsetl.github.io/tarshare/articles/operations.html) for storage and TLS settings.
 
 ## Installation
 
