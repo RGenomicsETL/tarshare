@@ -1,0 +1,20 @@
+digraph Coupling {
+  graph [rankdir=LR, bgcolor="transparent", pad="0.25", nodesep="0.35", ranksep="0.5", fontname="sans-serif"];
+  node [shape=box, style="rounded,filled", fontname="sans-serif", fontsize=12, color="#40546a", fillcolor="#edf4fb", margin="0.18,0.12"];
+  edge [fontname="sans-serif", fontsize=10, color="#40546a", arrowsize=0.75];
+  client [label="R test client\nProduction transport and helpers"];
+  service [label="ducknng service\nTransactional SQL methods"];
+  observations [label="Observed trace\nReplies, database snapshots,\nverified artifact bytes"];
+  model [label="Tarshare.tla\nAllowed transition relation", fillcolor="#e9f4e9"];
+  replay [label="Generated replay module\nAction schedule + abstraction map"];
+  oracle [label="TLC\nDoes a matching model path exist?", fillcolor="#e9f4e9"];
+  evidence [label="Evidence bundle\nTrace, rejected prefix, SQL,\nsource and runtime hashes", fillcolor="#fff3d8"];
+  mutants [label="Implementation mutants\nRemove a protective SQL condition", fillcolor="#fdebea"];
+  client -> service [label="real RPC"];
+  service -> observations [label="read-only observation"];
+  observations -> replay;
+  model -> replay [label="EXTENDS Tarshare"];
+  replay -> oracle;
+  oracle -> evidence [label="accept or reject"];
+  mutants -> service [label="negative controls", style=dashed, color="#9e453d"];
+}

@@ -1,42 +1,56 @@
 #!/bin/sh
-# Model-check TarshareV2 under both configurations, then verify that each
+# Model-check Tarshare under both configurations, then verify that each
 # seeded protocol bug is caught by TLC.
 # Usage: TLA2TOOLS=/path/to/tla2tools.jar sh design/spec/check.sh
 set -eu
 jar=${TLA2TOOLS:?set TLA2TOOLS to tla2tools.jar}
 here=$(cd "$(dirname "$0")" && pwd)
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+work=${TARSHARE_SPEC_EVIDENCE:-$(mktemp -d)}
+mkdir -p "$work"
+work=$(cd "$work" && pwd)
+sha256sum "$jar" "$here/Tarshare.tla" "$here/Tarshare.cfg" "$here/TarshareAwait.cfg" > "$work/inputs.sha256"
+printf 'Model-check evidence: %s\n' "$work"
 
 tlc() {
-  (cd "$1" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto \
-    -deadlock -metadir "$(mktemp -d "$work/meta.XXXXXX")" -config "$2" \
-    TarshareV2.tla 2>&1) |
-    grep -E "No error has been found|is violated|was violated|^[0-9]+ states generated" |
-    sed -n "1,2p"
+  log="$work/$(basename "$1")-$2.log"
+  meta=$(mktemp -d "$work/meta.XXXXXX")
+  status=0
+  (cd "$1" && java -XX:ActiveProcessorCount=2 -XX:+UseParallelGC -Xmx2g -cp "$jar" tlc2.TLC \
+    -workers 2 -seed 1 -fp 0 -deadlock -metadir "$meta" -config "$2" \
+    Tarshare.tla) > "$log" 2>&1 || status=$?
+  rm -rf "$meta"
+  case "$status" in
+    0) grep -q 'No error has been found' "$log" || return 1 ;;
+    12) grep -q 'Error: Invariant .* is violated' "$log" || return 1 ;;
+    13) grep -q 'Error: Temporal properties were violated' "$log" || return 1 ;;
+    *) printf 'TLC failed with exit status %s; see %s\n' "$status" "$log"; return 1 ;;
+  esac
+  grep -E 'No error has been found|is violated|was violated|were violated|^[0-9]+ states generated' "$log" |
+    sed -n '1,2p'
 }
 
 mutant() {
   dir="$work/$1"
   mkdir -p "$dir"
-  cp "$here/TarshareV2.tla" "$here/TarshareV2.cfg" "$dir/"
-  perl -0pi -e "$2" "$dir/TarshareV2.cfg"
-  perl -0pi -e "$3" "$dir/TarshareV2.tla"
-  if cmp -s "$here/TarshareV2.tla" "$dir/TarshareV2.tla"; then
+  cp "$here/Tarshare.tla" "$here/Tarshare.cfg" "$dir/"
+  perl -0pi -e "$2" "$dir/Tarshare.cfg"
+  perl -0pi -e "$3" "$dir/Tarshare.tla"
+  if cmp -s "$here/Tarshare.tla" "$dir/Tarshare.tla"; then
     echo "[$1] mutation did not apply"; exit 1
   fi
-  out=$(tlc "$dir" TarshareV2.cfg)
+  diff -u "$here/Tarshare.tla" "$dir/Tarshare.tla" > "$dir/mutation.patch" || [ "$?" -eq 1 ]
+  out=$(tlc "$dir" Tarshare.cfg)
   echo "[$1] $out"
   echo "$out" | grep -q "violated" || { echo "[$1] EXPECTED VIOLATION NOT FOUND"; exit 1; }
 }
 
 echo "[workers]"
-out_w=$(tlc "$here" TarshareV2.cfg)
+out_w=$(tlc "$here" Tarshare.cfg)
 echo "$out_w"
 echo "$out_w" | grep -q "No error has been found" || exit 1
 
 echo "[awaiter]"
-out_a=$(tlc "$here" TarshareV2Await.cfg)
+out_a=$(tlc "$here" TarshareAwait.cfg)
 echo "$out_a"
 echo "$out_a" | grep -q "No error has been found" || exit 1
 
@@ -62,7 +76,12 @@ mutant gc-ignores-read-holds '' \
 
 # 6. StepCommit overwrites completed step without epoch fencing: breaks StepAgreement.
 mutant step-commit-overwrites '' \
-  's/ELSE IF step_state\[k\]\[s\] = "completed"/ELSE IF FALSE/; s/IF run_state\[k\] # "running" \\\/ lease\[k\] # c \\\/ held_epoch\[c\] # epoch\[k\]/IF run_state[k] # "running"/'
+  's{(^StepCommit\(c\) ==\n.*?)(?=^Suspend\(c\) ==)}{
+    my $op = $1;
+    $op =~ s/ELSE IF step_state\[k\]\[s\] = "completed"/ELSE IF FALSE/ or die "Missing StepCommit completed guard";
+    $op =~ s/IF run_state\[k\] # "running" \\\/ lease\[k\] # c \\\/ held_epoch\[c\] # epoch\[k\]/IF run_state[k] # "running"/ or die "Missing StepCommit epoch guard";
+    $op
+  }mse or die "StepCommit operator not found";'
 
 # 7. Completed step not replayed: EffectOnce violated.
 mutant step-not-replayed '' \

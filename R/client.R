@@ -297,7 +297,7 @@ tarshare_store_call <- function(store, verb, params = list(), body = NULL, raw_r
   payload_json <- if (length(params) == 0L) {
     "{}"
   } else {
-    as.character(jsonlite::toJSON(params, auto_unbox = TRUE, null = "null", digits = NA))
+    as.character(jsonlite::toJSON(params, auto_unbox = TRUE, null = "null", digits = 17L))
   }
   method <- paste0("ts_", verb)
   timeout_ms <- tarshare_timeout_ms(store$timeout)

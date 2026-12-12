@@ -112,6 +112,12 @@ list(
 - `tarshare_collect(store, max_bytes = ..., max_age = ..., run_ttl = ...)` runs two-phase GC: evicting unpinned published runs by LRU/TTL and reaping abandoned open runs, then physically deleting unreferenced blobs via `ducknng_obj_delete()` while honoring active `read_holds` and `upload_holds`.
 - `tarshare_mirror_prune(store, max_bytes = ...)` prunes materialized client mirrors by LRU access time.
 
-## Formal verification
+## Model conformance
 
-The protocol state machine is specified in [design/spec/TarshareV2.tla](design/spec/TarshareV2.tla) and model-checked with TLC across 2.9 million distinct states (12 safety invariants, liveness, and 8 seeded-bug mutants). See [design/architecture.md](design/architecture.md) for the full design.
+![R clients exercise the real service. Observed states and the Tarshare model feed a replay checker, with SQL mutants as negative controls.](man/figures/conformance.svg)
+
+[Tarshare.tla](design/spec/Tarshare.tla) specifies leases, fencing epochs, retention, artifact holds, and durable-run transitions.
+
+The [conformance gate](design/conformance/README.md) drives concrete R clients against a real ducknng service. It compares database snapshots and verified artifact data with executions admitted by the model. The same checker must reject seeded defects in the registered SQL.
+
+This is bounded conformance evidence for the tested coordinator schedules, not a proof of every R code path. TLC safety and liveness checks on the model are separate from implementation conformance. See [the architecture](design/architecture.md) for the protocol's scope.

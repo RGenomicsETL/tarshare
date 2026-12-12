@@ -1,9 +1,9 @@
------------------------------ MODULE TarshareV2 -----------------------------
+------------------------------ MODULE Tarshare ------------------------------
 (***************************************************************************)
-(* Formal specification of the tarshare v2 protocol.                       *)
+(* Formal specification of the tarshare protocol.                          *)
 (*                                                                         *)
-(* One store (either a DuckDB+ducknng server or a conditional-PUT object   *)
-(* store) coordinates runs identified by key:                              *)
+(* One DuckDB+ducknng coordinator owns runs identified by key.             *)
+(* Local directories and object stores hold content-addressed artifacts.   *)
 (* - Clients share retention Owners independently of connection identity.  *)
 (* - Leases carry a strictly monotonic epoch; every state mutation fences  *)
 (*   on the current epoch so stale workers cannot corrupt runs or events.  *)
@@ -182,7 +182,7 @@ Claim(c) ==
                 /\ held_epoch' = [held_epoch EXCEPT ![c] = epoch[k] + 1]
                 /\ cur_step' = [cur_step EXCEPT ![c] = 1]
                 /\ seen' = [seen EXCEPT ![c] = EmptyStepVal]
-                /\ pc' = [pc EXCEPT ![c] = "stepping"]
+                /\ pc' = [pc EXCEPT ![c] = IF MaxSteps = 0 THEN "computing" ELSE "stepping"]
                 /\ UNCHANGED <<pins, read_holds, want, pin_intact>>
            ELSE /\ pc' = [pc EXCEPT ![c] = "waiting"]
                 /\ UNCHANGED <<run_state, lease, epoch, pins, read_holds,

@@ -6,4 +6,5 @@
 * Native handling of `data.table`, `formula`/`lm`/`glm`/`ggplot`, NSE-safe explicit `inputs`, and `profile = c("portable", "strict")` keys with portable alpha-normalization.
 * Two-tier non-quiescent GC (`tarshare_sync_pins()`, `tarshare_sync_targets()`, `tarshare_collect()` with LRU/TTL and physical `ducknng_obj_delete()`, plus `tarshare_mirror_prune()`) protected by connection-scoped read/upload holds.
 * Credential-free `targets` integration (`tar_shared()`, `tar_shared_raw()`, `tarshare_use_store()`, `tarshare_repository()`).
-* Formal TLA+ specification (`design/spec/TarshareV2.tla`) verified with TLC across 12 safety invariants, liveness, and 8 seeded-bug mutants.
+* Durable coordinator-wide fencing tokens survive run collection and restart. Metadata JSON preserves exact tokens through `2^53 - 1`; sequence exhaustion fails closed.
+* Formal TLA+ specification (`design/spec/Tarshare.tla`) checked with TLC under finite bounds for 12 safety invariants and liveness. Concrete R/SQL trace conformance, four SQL implementation mutants, and oracle contract checks run in CI. Eight model mutants test the model's safety and temporal properties.

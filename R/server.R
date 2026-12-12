@@ -353,8 +353,24 @@ tarshare_server_schema <- function(con) {
        seq INTEGER NOT NULL,
        bytes BLOB NOT NULL,
        PRIMARY KEY (pipe, key, seq)
-     )",
-    "UPDATE runs SET state = 'runnable', epoch = epoch + 1 WHERE state = 'running'"
+     )"
+  )
+  sequence <- DBI::dbGetQuery(con, "
+    SELECT sequence_name FROM duckdb_sequences()
+    WHERE database_name = current_database() AND schema_name = current_schema()
+      AND sequence_name = 'fencing_epochs'
+  ")
+  if (nrow(sequence) == 0L) {
+    create <- DBI::dbGetQuery(con, "
+      SELECT 'CREATE SEQUENCE IF NOT EXISTS fencing_epochs START ' ||
+             CAST(COALESCE(MAX(epoch), 0) + 1 AS VARCHAR) ||
+             ' MAXVALUE 9007199254740991 NO CYCLE' AS sql
+      FROM runs
+    ")$sql[[1L]]
+    tarshare_server_sql(con, create)
+  }
+  tarshare_server_sql(con,
+    "UPDATE runs SET state = 'runnable', epoch = nextval('fencing_epochs') WHERE state = 'running'"
   )
   invisible(NULL)
 }
@@ -415,7 +431,7 @@ tarshare_url_check <- function(url, tls, insecure) {
   invisible(url)
 }
 
-# Build atomic SQL protocol methods implementing TarshareV2.tla directly on DuckDB + ducknng_obj_*.
+# Transactional coordinator methods exposed over ducknng.
 tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, inline_max_bytes,
                                   instance_token) {
   pipe <- "(SELECT pipe_id FROM ducknng_request_subject())"
@@ -444,7 +460,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
       WHERE state = 'suspended' AND wake_at_ms IS NOT NULL AND wake_at_ms <= {now};
   "
 
-  # Referenced artifacts (matches TarshareV2.tla ReferencedObjects exactly!)
+  # Artifact references protected from physical collection.
   ref_artifacts <- "
     SELECT artifact_id FROM runs WHERE artifact_id IS NOT NULL
     UNION SELECT artifact_id FROM events WHERE artifact_id IS NOT NULL
@@ -464,7 +480,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
       });
     ",
 
-    # CLAIM key format owner parent_key (exact TarshareV2 Claim transition; re-entrant claim -> busy)
+    # CLAIM key format owner parent_key (single-flight lease; re-entrant claim -> busy)
     claim = paste(wake_sql, "
       INSERT INTO runs (key, state, epoch, format, parent_key, created_ms, updated_ms, last_access_ms)
         SELECT @key, 'runnable', 0, COALESCE(@format, 'rds'), NULLIF(@parent_key, ''), {now}, {now}, {now}
@@ -493,8 +509,8 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
             AND NOT EXISTS (SELECT 1 FROM leases WHERE key = @key)
         );
 
-      -- Claim single-flight lease with epoch' = epoch + 1 if runnable and unleased
-      UPDATE runs SET state = 'running', epoch = epoch + 1, updated_ms = {now}
+      -- Acquire a fresh fencing token if runnable and unleased
+      UPDATE runs SET state = 'running', epoch = nextval('fencing_epochs'), updated_ms = {now}
         WHERE key = @key AND state = 'runnable'
           AND NOT EXISTS (SELECT 1 FROM leases WHERE key = @key);
       INSERT INTO leases (key, pipe, epoch, acquired_ms)
@@ -552,7 +568,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
         ORDER BY r.created_ms ASC, r.key ASC
         LIMIT 1;
 
-      UPDATE runs SET state = 'running', epoch = epoch + 1, updated_ms = {now}
+      UPDATE runs SET state = 'running', epoch = nextval('fencing_epochs'), updated_ms = {now}
         WHERE key IN (SELECT k FROM _wn_pick) AND state = 'runnable';
       INSERT INTO leases (key, pipe, epoch, acquired_ms)
         SELECT r.key, {pipe}, r.epoch, {now}
@@ -689,7 +705,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
           AND EXISTS (SELECT 1 FROM _slp_t WHERE should_suspend);
       UPDATE runs
         SET state = 'suspended',
-            epoch = epoch + 1,
+            epoch = nextval('fencing_epochs'),
             wake_at_ms = (SELECT wake_ms FROM _slp_t LIMIT 1),
             wait_signal = NULL,
             updated_ms = {now}
@@ -754,7 +770,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
           );
       UPDATE runs
         SET state = 'suspended',
-            epoch = epoch + 1,
+            epoch = nextval('fencing_epochs'),
             wake_at_ms = NULL,
             wait_signal = @signal_name,
             updated_ms = {now}
@@ -792,7 +808,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
       DELETE FROM leases WHERE key = @key AND pipe = {pipe};
       UPDATE runs
         SET state = 'suspended',
-            epoch = epoch + 1,
+            epoch = nextval('fencing_epochs'),
             wake_at_ms = CASE WHEN NULLIF(@wake_at_ms, '') IS NOT NULL THEN CAST(@wake_at_ms AS BIGINT) ELSE NULL END,
             wait_signal = NULLIF(@wait_signal, ''),
             updated_ms = {now}
@@ -814,10 +830,10 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
       SELECT to_json({ok: true});
     ",
 
-    # ABANDON key epoch (cleanly releases lease on caught R error -> state='runnable', epoch+1)
+    # ABANDON key epoch (releases the lease and fences its token)
     abandon = "
       UPDATE runs
-        SET state = 'runnable', epoch = epoch + 1, updated_ms = {now}
+        SET state = 'runnable', epoch = nextval('fencing_epochs'), updated_ms = {now}
         WHERE key = @key AND state = 'running'
           AND EXISTS (SELECT 1 FROM leases WHERE key = @key AND pipe = {pipe} AND epoch = CAST(@epoch AS BIGINT));
       DELETE FROM leases WHERE key = @key AND pipe = {pipe} AND epoch = CAST(@epoch AS BIGINT);
@@ -845,7 +861,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
         WHERE COALESCE(CAST(@cascade AS BOOLEAN), TRUE)
       )
       UPDATE runs
-        SET state = 'cancelled', epoch = epoch + 1, wake_at_ms = NULL,
+        SET state = 'cancelled', epoch = nextval('fencing_epochs'), wake_at_ms = NULL,
             wait_signal = NULL, updated_ms = {now}
         WHERE key IN (SELECT key FROM tree)
           AND state IN ('runnable', 'running', 'suspended');
@@ -867,12 +883,12 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
       DELETE FROM holds WHERE pipe = {pipe} AND kind = 'upload';
       DELETE FROM staged WHERE pipe = {pipe};
       UPDATE runs
-        SET state = 'failed', epoch = epoch + 1, error_msg = @error_msg, updated_ms = {now}
+        SET state = 'failed', epoch = nextval('fencing_epochs'), error_msg = @error_msg, updated_ms = {now}
         WHERE key = @key;
       SELECT to_json({failed: true});
     ",
 
-    # PUBLISH key epoch format artifact_id result_inline size_bytes owner (exact TarshareV2 Publish!)
+    # PUBLISH key epoch format artifact_id result_inline size_bytes owner (fenced, first-writer publication)
     publish = "
       SELECT error('tarshare_cancelled: Run was cancelled: ' || @key)
         WHERE EXISTS (SELECT 1 FROM runs WHERE key = @key AND state = 'cancelled');
@@ -908,7 +924,7 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
 
       UPDATE runs
         SET state = 'published',
-            epoch = epoch + 1,
+            epoch = nextval('fencing_epochs'),
             artifact_id = NULLIF(@artifact_id, ''),
             format = COALESCE(@format, 'rds'),
             result_inline = NULLIF(@result_inline, ''),
@@ -1309,12 +1325,12 @@ tarshare_server_verbs <- function(service, obj_store_name, obj_root, obj_is_s3, 
     ")
   )
 
-  # Pipe-close hook: exact TarshareV2 Crash / Blip transition!
+  # Pipe-close cleanup for connection-scoped leases and holds.
   # Release dead pipes' leases, bump epochs on their running runs (moving running -> runnable),
   # and drop their read/upload holds and staged chunks.
   pipe_close <- fill("
     UPDATE runs
-      SET state = 'runnable', epoch = epoch + 1, updated_ms = {now}
+      SET state = 'runnable', epoch = nextval('fencing_epochs'), updated_ms = {now}
       WHERE state = 'running'
         AND key IN (SELECT key FROM leases WHERE pipe NOT IN {live});
     DELETE FROM leases WHERE pipe NOT IN {live};
